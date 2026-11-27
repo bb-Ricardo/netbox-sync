@@ -63,6 +63,7 @@ class NetBoxHandler:
 
         self.settings = NetBoxConfig().parse()
         self.inventory = NetBoxInventory()
+        self.allow_orphaned_statuses()
 
         # flood the console
         if log.level == DEBUG3:
@@ -986,6 +987,16 @@ class NetBoxHandler:
                         if isinstance(value, (NetBoxObject, NBObjectList)) and value.get_nb_reference() is None:
                             log.error(f"Unfortunately updated item {key} for object "
                                       f"{this_object.get_display_name()} could not be fully resolved: {repr(value)}")
+
+    def allow_orphaned_statuses(self):
+        """
+        The orphaned_device_status and orphaned_vm_status options may name a status which
+        NetBox's FIELD_CHOICES setting added (e.g. 'deleted'). Accept that status for its
+        object type; any other status outside NetBox's built-in choices is still rejected.
+        """
+
+        NBDevice.add_status_choice(grab(self.settings, "orphaned_device_status"))
+        NBVM.add_status_choice(grab(self.settings, "orphaned_vm_status"))
 
     def prune_data(self):
         """
