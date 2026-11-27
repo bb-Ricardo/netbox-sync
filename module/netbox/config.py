@@ -134,6 +134,17 @@ class NetBoxConfig(ConfigBase):
                          """,
                          default_value=30),
 
+            ConfigOption("prune_devices",
+                         bool,
+                         description="""Whether orphaned devices are pruned as well. If false, orphaned
+                         devices and everything attached to them (interfaces, their IP and MAC
+                         addresses, inventory items, power ports, module bays, modules and cables) are
+                         tagged as orphaned but never deleted, while orphaned virtual machines are still
+                         pruned. A VM which is gone from its source is gone; a device can still exist
+                         (removed from a vCenter, BMC unreachable)
+                         """,
+                         default_value=True),
+
             ConfigOption("ignore_unknown_source_object_pruning",
                          bool,
                          description="""This will tell netbox-sync to ignore objects in NetBox

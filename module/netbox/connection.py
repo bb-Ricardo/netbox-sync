@@ -987,6 +987,32 @@ class NetBoxHandler:
                             log.error(f"Unfortunately updated item {key} for object "
                                       f"{this_object.get_display_name()} could not be fully resolved: {repr(value)}")
 
+    @staticmethod
+    def is_device_object(this_object):
+        """
+        Return True if this object is a device or belongs to one: its interfaces, the IP and
+        MAC addresses assigned to them, inventory items, power ports, module bays, modules and
+        cables (this program only adds cables between device ports).
+
+        Parameters
+        ----------
+        this_object: NetBoxObject
+            the object to check
+
+        Returns
+        -------
+        bool: True if the object is a device or a part of one
+        """
+
+        if isinstance(this_object, (NBDevice, NBInterface, NBInventoryItem, NBPowerPort,
+                                    NBModuleBay, NBModule, NBCable)):
+            return True
+
+        if isinstance(this_object, (NBIPAddress, NBMACAddress)):
+            return isinstance(this_object.get_device_vm(), NBDevice)
+
+        return False
+
     def prune_data(self):
         """
         Prune objects in NetBox if they are no longer present in any source.
@@ -999,6 +1025,10 @@ class NetBoxHandler:
             return
 
         log.info("Pruning orphaned data in NetBox")
+
+        prune_devices = grab(self.settings, "prune_devices", fallback=True)
+        if prune_devices is False:
+            log.info("Orphaned devices and their parts are kept ('prune_devices' is false)")
 
         disabled_sources_tags = \
             [x.source_tag for x in self.inventory.source_list if grab(x, "settings.enabled", fallback=False) is False]
@@ -1023,6 +1053,11 @@ class NetBoxHandler:
                 date_last_update = grab(this_object, "data.last_updated")
 
                 if date_last_update is None:
+                    continue
+
+                if prune_devices is False and self.is_device_object(this_object) is True:
+                    log.debug2(f"Object '{this_object.get_display_name()}' belongs to a device and "
+                               f"'prune_devices' is false. Skipping pruning.")
                     continue
 
                 if bool(set(this_object_tags).intersection(disabled_sources_tags)) is True:
