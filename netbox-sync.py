@@ -117,6 +117,16 @@ def main():
         log.debug(f"Retrieving data from source '{source.name}'")
         source.apply()
 
+    # objects a source skipped because it couldn't read them completely still exist,
+    # don't give them the orphaned status or delete them
+    if nb_handler.settings.prune_enabled is True:
+        for source in sources:
+            skipped_objects = getattr(source, "objects_skipped_with_unknown_tags", None) or list()
+            if len(skipped_objects) > 0:
+                nb_handler.settings.prune_enabled = False
+                log.warning(f"disabling pruning as source '{source.name}' skipped {len(skipped_objects)} "
+                            f"objects it couldn't read completely")
+
     # add/remove tags to/from all inventory items
     inventory.tag_all_the_things(nb_handler)
 

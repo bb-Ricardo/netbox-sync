@@ -181,6 +181,9 @@ class VMWareHandler(SourceBase):
 
         self.init_successful = True
 
+        # names of VMs skipped because their vCenter tags couldn't be read
+        self.objects_skipped_with_unknown_tags = list()
+
         # instantiate source specific vars
         self.network_data = {
             "vswitch": dict(),
@@ -1350,11 +1353,12 @@ class VMWareHandler(SourceBase):
 
         Returns
         -------
-        tag_list: list
-            list of NBTag objets retrieved from vCenter for this object
+        tag_list: list, None
+            list of NBTag objets retrieved from vCenter for this object, None if the tags
+            couldn't be read: the object's tags are unknown, which is not the same as no tags
         """
         if obj is None:
-            return
+            return list()
 
         tag_list = list()
         if self.tag_session is not None:
@@ -1372,7 +1376,7 @@ class VMWareHandler(SourceBase):
                         DynamicID(type=object_key[0], id=object_key[1]))
                 except Exception as e:
                     log.error(f"Unable to retrieve vCenter tags for '{obj.name}': {e}")
-                    return
+                    return None
 
                 attached_tags_cache[object_key] = object_tag_ids
 
@@ -1393,7 +1397,7 @@ class VMWareHandler(SourceBase):
                     tag_description = tag.description
                 except Exception as e:
                     log.error(f"Unable to retrieve vCenter tag '{tag_id}' for '{obj.name}': {e}")
-                    continue  # skip tag entirely if basic fetch fails
+                    return None
 
                 category_name = None
                 if bool(self.settings.tag_name_include_category) is True:
@@ -1404,7 +1408,9 @@ class VMWareHandler(SourceBase):
                             category_name = self.tag_session.tagging.Category.get(tag.category_id).name
                             tag_category_name_cache[tag.category_id] = category_name
                     except Exception as e:
-                        log.debug(f"Unable to retrieve category of vCenter tag '{tag_name}': {e}")
+                        # without its category the tag would get another name in NetBox
+                        log.error(f"Unable to retrieve category of vCenter tag '{tag_name}' for '{obj.name}': {e}")
+                        return None
 
                 if tag_name is not None:
                     if tag_description is not None and len(f"{tag_description}") > 0:
@@ -1433,14 +1439,16 @@ class VMWareHandler(SourceBase):
 
         Returns
         -------
-        tag_list: list
-            a list of NBTag objets retrieved from vCenter for this object
+        tag_list: list, None
+            a list of NBTag objets retrieved from vCenter for this object, None if one of the
+            tag lookups failed: the object's tags are unknown for this run
         """
 
         if obj is None:
-            return
+            return list()
 
-        tag_list = list()
+        # the object itself and/or its parents, depending on the tag source setting
+        tag_objects = list()
 
         if isinstance(obj, (vim.ClusterComputeResource, vim.ComputeResource)):
             tag_source = self.settings.cluster_tag_source
@@ -1452,34 +1460,41 @@ class VMWareHandler(SourceBase):
             raise ValueError(f"Tags for '{grab(obj, '_wsdlName')}' are not supported")
 
         if tag_source is None or self.tag_session is None:
-            return tag_list
+            return list()
 
         log.debug2(f"Collecting tags for {self.get_object_name(obj)}")
 
         if "object" in tag_source:
-            tag_list.extend(self.get_vmware_object_tags(obj))
+            tag_objects.append(obj)
         if "parent_folder_1" in tag_source or "parent_folder_2" in tag_source:
             parent_folder_1 = self.get_parent_object_by_class(obj, vim.Folder)
             if parent_folder_1 is not None:
                 if "parent_folder_1" in tag_source:
-                    tag_list.extend(self.get_vmware_object_tags(parent_folder_1))
+                    tag_objects.append(parent_folder_1)
                 if "parent_folder_2" in tag_source:
                     # the folder parent_folder_1 is organized in. Above the top folder of a datacenter
                     # is the datacenter itself, which is not a folder
                     parent_folder_2 = self.get_cached_property(parent_folder_1, "parent")
                     if isinstance(parent_folder_2, vim.Folder):
-                        tag_list.extend(self.get_vmware_object_tags(parent_folder_2))
+                        tag_objects.append(parent_folder_2)
         if not isinstance(obj, (vim.ClusterComputeResource, vim.ComputeResource)) and "cluster" in tag_source:
             cluster = self.get_parent_object_by_class(obj, vim.ClusterComputeResource)
             if cluster is not None:
-                tag_list.extend(self.get_vmware_object_tags(cluster))
+                tag_objects.append(cluster)
             single_cluster = self.get_parent_object_by_class(obj, vim.ComputeResource)
             if single_cluster is not None:
-                tag_list.extend(self.get_vmware_object_tags(single_cluster))
+                tag_objects.append(single_cluster)
         if "datacenter" in tag_source:
             datacenter = self.get_parent_object_by_class(obj, vim.Datacenter)
             if datacenter is not None:
-                tag_list.extend(self.get_vmware_object_tags(datacenter))
+                tag_objects.append(datacenter)
+
+        tag_list = list()
+        for tag_object in tag_objects:
+            object_tags = self.get_vmware_object_tags(tag_object)
+            if object_tags is None:
+                return None
+            tag_list.extend(object_tags)
 
         return tag_list
 
@@ -1708,7 +1723,7 @@ class VMWareHandler(SourceBase):
 
     def add_device_vm_to_inventory(self, object_type, object_data, pnic_data=None, vnic_data=None,
                                    nic_ips=None, p_ipv4=None, p_ipv6=None, vmware_object=None, disk_data=None,
-                                   fc_hba_data=None):
+                                   fc_hba_data=None, vcenter_tags_unknown=False):
         """
         Add/update device/VM object in inventory based on gathered data.
 
@@ -1929,7 +1944,8 @@ class VMWareHandler(SourceBase):
         # verify if source tags have been removed from object.
         new_object_tags = list(map(NetBoxObject.extract_tag_name, object_data.get("tags", list())))
 
-        for object_tag in device_vm_object.data.get("tags", list()):
+        # the vCenter tags couldn't be read in this run, keep the tags synced in previous runs
+        for object_tag in [] if vcenter_tags_unknown is True else device_vm_object.data.get("tags", list()):
 
             if not f'{object_tag.data.get("description")}'.startswith(primary_tag_name):
                 continue
@@ -2916,7 +2932,7 @@ class VMWareHandler(SourceBase):
             data["tenant"] = {"name": tenant_name}
 
         cluster_tags = self.get_object_relation(full_cluster_name, "cluster_tag_relation")
-        cluster_tags.extend(self.collect_object_tags(obj))
+        cluster_tags.extend(self.collect_object_tags(obj) or list())
         if len(cluster_tags) > 0:
             data["tags"] = cluster_tags
 
@@ -3203,7 +3219,8 @@ class VMWareHandler(SourceBase):
         host_tags = self.get_object_relation(name, "host_tag_relation")
 
         # get vCenter tags
-        host_tags.extend(self.collect_object_tags(obj))
+        host_vcenter_tags = self.collect_object_tags(obj)
+        host_tags.extend(host_vcenter_tags or list())
 
         # prepare host data model
         host_data = {
@@ -3648,7 +3665,8 @@ class VMWareHandler(SourceBase):
             self.add_device_vm_to_inventory(NBDevice, object_data=host_data, pnic_data=pnic_data_dict,
                                             vnic_data=vnic_data_dict, nic_ips=vnic_ips,
                                             p_ipv4=host_primary_ip4, p_ipv6=host_primary_ip6, vmware_object=obj,
-                                            fc_hba_data=fc_hba_data_dict)
+                                            fc_hba_data=fc_hba_data_dict,
+                                            vcenter_tags_unknown=host_vcenter_tags is None)
 
         # add cables to the switch ports which were reported via CDP/LLDP
         if device_object is not None:
@@ -3912,15 +3930,23 @@ class VMWareHandler(SourceBase):
         # get vCenter tags
         vcenter_tags = self.collect_object_tags(obj)
 
+        # without its tags it's unknown if the VM is excluded. Syncing an excluded VM can let it take
+        # over the NetBox object of another VM (a copy with the same MAC addresses)
+        if vcenter_tags is None and len(self.settings.vm_exclude_by_tag_filter or list()) > 0:
+            log.warning(f"Unable to read the vCenter tags of virtual machine '{name}', it can't be checked "
+                        f"against 'vm_exclude_by_tag_filter'. Skipping")
+            self.objects_skipped_with_unknown_tags.append(name)
+            return
+
         # check if VM tag excludes VM from being synced to NetBox
-        vcenter_tag_names = [NetBoxObject.extract_tag_name(t) for t in vcenter_tags]
+        vcenter_tag_names = [NetBoxObject.extract_tag_name(t) for t in vcenter_tags or list()]
         for sync_exclude_tag in self.settings.vm_exclude_by_tag_filter or list():
             if sync_exclude_tag in vcenter_tag_names:
                 log.debug(f"Virtual machine vCenter tag '{sync_exclude_tag}' in matches 'vm_exclude_by_tag_filter'. "
                           f"Skipping")
                 return
 
-        vm_tags.extend(vcenter_tags)
+        vm_tags.extend(vcenter_tags or list())
 
         # vm memory depending on setting
         vm_memory = grab(vm_config, "hardware.memoryMB", fallback=0)
@@ -4305,7 +4331,8 @@ class VMWareHandler(SourceBase):
         # add VM to inventory
         self.add_device_vm_to_inventory(NBVM, object_data=vm_data, vnic_data=nic_data,
                                         nic_ips=nic_ips, p_ipv4=vm_primary_ip4, p_ipv6=vm_primary_ip6,
-                                        vmware_object=obj, disk_data=disk_data)
+                                        vmware_object=obj, disk_data=disk_data,
+                                        vcenter_tags_unknown=vcenter_tags is None)
 
         return
 
