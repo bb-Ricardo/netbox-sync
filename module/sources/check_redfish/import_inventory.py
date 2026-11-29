@@ -11,6 +11,7 @@ import os
 import glob
 import hashlib
 import json
+import re
 from ipaddress import ip_interface
 
 from packaging import version
@@ -27,6 +28,10 @@ from module.netbox import *
 # short digest of the full name, so two long slots sharing a prefix stay distinct bays.
 MODULE_BAY_NAME_MAX_LENGTH = 64
 MODULE_BAY_NAME_HASH_LENGTH = 8
+
+# names of power supply bays as device type templates define them, e.g. "PSU1", "PSU-1", "PSU 1",
+# "PS1" or "Power Supply 1". The number is the slot.
+PSU_BAY_NAME_PATTERN = re.compile(r"^(?:psu|ps|power[\s_-]*supply)[\s_-]*(\d+)\b", re.IGNORECASE)
 
 log = get_logger()
 
@@ -400,6 +405,119 @@ class CheckRedfish(SourceBase):
 
         self.device_object.update(data=device_data, source=self)
 
+    @staticmethod
+    def power_supply_slot_name(ps: dict) -> str:
+        """
+        Return the slot based name of a reported power supply, e.g. "PSU1 Slot 1" for a Lenovo
+        supply named "PSU1" in location "Slot 1". It names the power port and, unless a bay of the
+        device matches the slot (see 'resolve_power_supply_bay_name'), the module bay.
+        """
+
+        ps_name = get_string_or_none(grab(ps, "name"))
+        bay = get_string_or_none(grab(ps, "bay"))
+
+        if ps_name.lower().startswith("hp"):
+            ps_name = "Power Supply"
+
+        if bay is not None and f"{bay}" not in ps_name:
+            ps_name += f" {bay}"
+
+        return ps_name
+
+    @staticmethod
+    def power_supply_slot_number(ps: dict):
+        """
+        Return the slot number of a reported power supply, or None if it is not clear.
+
+        The number comes from the reported bay (Lenovo "Slot 1", HPE bay number 1) and, without
+        a bay, from the name. It is only clear if exactly one number is found.
+        """
+
+        for value in [grab(ps, "bay"), grab(ps, "name")]:
+            value = get_string_or_none(value)
+            if value is None:
+                continue
+            numbers = re.findall(r"\d+", value)
+            if len(numbers) == 1:
+                return int(numbers[0])
+            if len(numbers) > 1:
+                return None
+
+        return None
+
+    def resolve_power_supply_bay_name(self, slot_name: str, slot_number, reserved_names: set,
+                                      claimed_bays: list) -> str:
+        """
+        Return the name of the module bay a power supply belongs in.
+
+        A bay named like the supply's slot name wins, so bays created by earlier runs keep their
+        module. Otherwise an existing bay of the device for the same slot number is used, e.g. the
+        bay "PSU1" or "PSU-1" a device type template created. NetBox device type templates name
+        their bays in many ways and the reported names never match them exactly. Without such a
+        bay the slot name is used and a new bay is created.
+
+        Templates that number their supplies from 0 (e.g. "PSU0" and "PSU1") are shifted by one,
+        since the reported slot numbers start at 1.
+
+        Parameters
+        ----------
+        slot_name: str
+            the slot based name of the supply, see 'power_supply_slot_name'
+        slot_number: int, None
+            the slot number of the supply, see 'power_supply_slot_number'
+        reserved_names: set
+            the slot names of all supplies of this run; such a bay belongs to its own supply
+        claimed_bays: list
+            bays already picked for another supply in this run, extended by the picked bay
+        """
+
+        bay_name = self.module_bay_name({"bay_name": slot_name})
+
+        device_bays = [x for x in self.inventory.get_all_items(NBModuleBay)
+                       if grab(x, "data.device") == self.device_object]
+
+        for module_bay in device_bays:
+            if grab(module_bay, "data.name") == bay_name:
+                claimed_bays.append(module_bay)
+                return bay_name
+
+        if slot_number is None:
+            return bay_name
+
+        # template bays for power supplies, with their slot number
+        psu_bays = list()
+        for module_bay in device_bays:
+            match = PSU_BAY_NAME_PATTERN.match(grab(module_bay, "data.name") or "")
+            if match is not None:
+                psu_bays.append((int(match.group(1)), module_bay))
+
+        # decided on all bays of the device, so a bay claimed earlier in the run still counts
+        if 0 in [number for number, _ in psu_bays]:
+            slot_number -= 1
+
+        candidates = [(number, module_bay) for number, module_bay in psu_bays
+                      if grab(module_bay, "data.name") not in reserved_names and module_bay not in claimed_bays]
+
+        matching_bays = list()
+        for number, module_bay in candidates:
+            if number != slot_number:
+                continue
+            # never install a supply into a bay that holds something else
+            installed = [x for x in self.inventory.get_all_items(NBModule)
+                         if grab(x, "data.module_bay") == module_bay]
+            if any(grab(x, "data.custom_fields.inventory_type") != "Power Supply" for x in installed):
+                continue
+            matching_bays.append(module_bay)
+
+        if len(matching_bays) != 1:
+            return bay_name
+
+        claimed_bays.append(matching_bays[0])
+        log.debug(f"Power supply '{slot_name}' of '{self.device_object.get_display_name()}' "
+                  f"uses existing module bay '{grab(matching_bays[0], 'data.name')}'")
+
+        return grab(matching_bays[0], "data.name")
+
     def update_power_supply(self):
 
         # get power supplies
@@ -410,30 +528,34 @@ class CheckRedfish(SourceBase):
 
         current_ps.sort(key=lambda x: grab(x, "data.name") or "")
 
+        present_ps = [x for x in grab(self.inventory_file_content, "inventory.power_supply", fallback=list())
+                      if grab(x, "operation_status") not in ["NotPresent", "Absent"]]
+
+        # the bay of a supply that names it exactly is never taken for another one
+        reserved_bay_names = {self.module_bay_name({"bay_name": self.power_supply_slot_name(x)})
+                              for x in present_ps}
+        claimed_bays = list()
+
         ps_index = 1
         ps_items = list()
         # each power port with the bay name of its supply, linked after update_all_items creates
         # the modules further down
         power_port_links = list()
-        for ps in grab(self.inventory_file_content, "inventory.power_supply", fallback=list()):
+        for ps in present_ps:
 
-            if grab(ps, "operation_status") in ["NotPresent", "Absent"]:
-                continue
-
-            ps_name = get_string_or_none(grab(ps, "name"))
+            ps_name = self.power_supply_slot_name(ps)
             ps_type = get_string_or_none(grab(ps, "type"))
-            bay = get_string_or_none(grab(ps, "bay"))
             capacity_in_watt = grab(ps, "capacity_in_watt")
             firmware = get_string_or_none(grab(ps, "firmware"))
             health_status = get_string_or_none(grab(ps, "health_status"))
             model = get_string_or_none(grab(ps, "model"))
 
-            # set name
-            if ps_name.lower().startswith("hp"):
-                ps_name = "Power Supply"
-
-            if bay is not None and f"{bay}" not in ps_name:
-                ps_name += f" {bay}"
+            # the slot, not the AC/DC bearing display name, so a swap reuses the bay
+            bay_name = ps_name
+            if self.use_modules() is True:
+                bay_name = self.resolve_power_supply_bay_name(
+                    ps_name, self.power_supply_slot_number(ps),
+                    reserved_bay_names - {self.module_bay_name({"bay_name": ps_name})}, claimed_bays)
 
             name_details = list()
             if ps_type is not None:
@@ -456,8 +578,7 @@ class CheckRedfish(SourceBase):
             ps_items.append({
                 "health": health_status,
                 "description": description,
-                # the slot, not the AC/DC bearing display name, so a swap reuses the bay
-                "bay_name": ps_name,
+                "bay_name": bay_name,
                 "full_name": name,
                 "model": model,
                 "serial": get_string_or_none(grab(ps, "serial")),
@@ -481,7 +602,18 @@ class CheckRedfish(SourceBase):
 
             # add/update power supply data
             ps_object = None
+
+            # a port of the supply module in this bay is the supply's port, whatever its name;
+            # NetBox names it after the bay position when it installs a module type's ports
             for current_ps_item in current_ps:
+                if self.use_modules() is True and \
+                        grab(current_ps_item, "data.module.data.module_bay.data.name") == bay_name:
+                    ps_object = current_ps_item
+                    break
+
+            for current_ps_item in current_ps:
+                if ps_object is not None:
+                    break
                 current_ps_item_name = grab(current_ps_item, "data.name", fallback="")
                 if ps_name.lower() in current_ps_item_name.lower():
                     ps_object = current_ps_item
@@ -501,7 +633,7 @@ class CheckRedfish(SourceBase):
                 ps_object.update(data=data_to_update, source=self)
                 current_ps.remove(ps_object)
 
-            power_port_links.append((ps_object, ps_name))
+            power_port_links.append((ps_object, bay_name))
 
             ps_index += 1
 
