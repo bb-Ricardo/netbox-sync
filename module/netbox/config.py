@@ -80,12 +80,15 @@ class NetBoxConfig(ConfigBase):
                          str,
                          description="""Schema ID of a NetBox Branching branch (requires the NetBox
                          Branching plugin). If set, the header 'X-NetBox-Branch: <schema_id>' is sent
-                         with every NetBox API request, so all reads and writes are performed inside
+                         with every NetBox API request, so reads and writes are performed inside
                          this branch. The value is the branch's 8-character schema ID shown on the
                          branch detail page in NetBox. Branch selection is stateless, hence the header
-                         is required on every request. Mutually exclusive with 'branch_name' and
-                         'branch_id'. If none of the three is set, no branch header is sent and
-                         requests target the main schema.
+                         is required on every request. The branch is looked up via the plugin API at
+                         startup and must exist with status 'ready'. Mutually exclusive with
+                         'branch_name' and 'branch_id'. If none of the three is set, no branch header
+                         is sent and requests target the main schema. Note: the plugin does not
+                         branch custom fields, so custom fields created during a branch run are
+                         written to the main schema immediately.
                          """,
                          config_example="td5smq0f"),
 
@@ -94,8 +97,11 @@ class NetBoxConfig(ConfigBase):
                          description="""Name of a NetBox Branching branch (requires the NetBox Branching
                          plugin). Alternative to 'branch_schema_id': the name is resolved to the
                          branch's schema ID via the plugin API at startup and then sent as
-                         'X-NetBox-Branch' header with every NetBox API request.
-                         Mutually exclusive with 'branch_schema_id' and 'branch_id'.
+                         'X-NetBox-Branch' header with every NetBox API request. The branch must
+                         exist with status 'ready'. Mutually exclusive with 'branch_schema_id' and
+                         'branch_id'. Note: the plugin does not branch custom fields, so custom
+                         fields created during a branch run are written to the main schema
+                         immediately.
                          """,
                          config_example="my-feature-branch"),
 
@@ -104,8 +110,11 @@ class NetBoxConfig(ConfigBase):
                          description="""NetBox ID of a NetBox Branching branch (requires the NetBox
                          Branching plugin). Alternative to 'branch_schema_id': the ID is resolved to
                          the branch's schema ID via the plugin API at startup and then sent as
-                         'X-NetBox-Branch' header with every NetBox API request.
-                         Mutually exclusive with 'branch_schema_id' and 'branch_name'.
+                         'X-NetBox-Branch' header with every NetBox API request. The branch must
+                         exist with status 'ready'. Mutually exclusive with 'branch_schema_id' and
+                         'branch_name'. Note: the plugin does not branch custom fields, so custom
+                         fields created during a branch run are written to the main schema
+                         immediately.
                          """,
                          config_example=1),
 
