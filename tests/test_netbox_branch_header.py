@@ -8,15 +8,22 @@
 #  repository or visit: <https://opensource.org/licenses/MIT>.
 
 """
-NetBox Branching support: a configured branch (schema ID, name or ID) is sent as
-'X-NetBox-Branch' header on the shared NetBox session (and therefore on every API
-request). Name/ID are resolved to the schema ID via the plugin API first, because the
-plugin only accepts the schema ID in the header.
+NetBox Branching support: a configured branch (schema ID, name or ID) is validated
+against the branching plugin API at startup (it must exist and have status 'ready')
+and its schema ID is then sent as 'X-NetBox-Branch' header on the shared NetBox
+session (and therefore on every API request). The header only accepts the schema ID,
+so name/ID are resolved first. The plugin's branches endpoint ignores '?schema_id=',
+so a configured schema ID is matched client side against the full branch list.
 """
 import pytest
 
 from module.netbox.config import NetBoxConfig
 from module.netbox.connection import NetBoxHandler
+
+BRANCHES_URL = "https://netbox.example.com/api/plugins/branching/branches/"
+
+READY_BRANCH = {"id": 7, "name": "my-feature-branch", "schema_id": "ab12cd34",
+                "status": {"value": "ready", "label": "Ready"}}
 
 
 class _Settings:
@@ -51,21 +58,78 @@ def _handler(settings):
     return handler
 
 
+def _list_response(branches, next_url=None):
+    return _FakeResponse(payload={"count": len(branches), "next": next_url, "results": branches})
+
+
 def test_no_branch_header_by_default():
     handler = _handler(_Settings())
     handler.setup_branch_header()
     assert "X-NetBox-Branch" not in handler.session.headers
 
 
-def test_branch_schema_id_is_sent_as_header_without_api_call():
-    handler = _handler(_Settings(branch_schema_id="td5smq0f"))
+def test_branch_schema_id_is_looked_up_client_side_and_sent_as_header():
+    handler = _handler(_Settings(branch_schema_id="ab12cd34"))
+    requested = []
 
-    def _fail_on_request(*args, **kwargs):
-        raise AssertionError("no API call expected when branch_schema_id is set directly")
+    def _fake_get(url, params=None, **kwargs):
+        requested.append({"url": url, "params": params,
+                          "branch_header_sent": "X-NetBox-Branch" in handler.session.headers})
+        return _list_response([READY_BRANCH])
 
-    handler.session.get = _fail_on_request
+    handler.session.get = _fake_get
     handler.setup_branch_header()
-    assert handler.session.headers["X-NetBox-Branch"] == "td5smq0f"
+
+    # the branches endpoint ignores ?schema_id=, the list is queried and matched client side
+    assert requested[0]["url"] == BRANCHES_URL
+    assert "schema_id" not in (requested[0]["params"] or {})
+    # the lookup must happen on the main schema, i.e. without any branch header set
+    assert requested[0]["branch_header_sent"] is False
+    assert handler.session.headers["X-NetBox-Branch"] == "ab12cd34"
+
+
+def test_branch_schema_id_is_matched_on_a_later_page():
+    handler = _handler(_Settings(branch_schema_id="ab12cd34"))
+    calls = []
+
+    def _fake_get(url, params=None, **kwargs):
+        calls.append(url)
+        if len(calls) == 1:
+            other = {"id": 1, "name": "other", "schema_id": "yyyyyyyy",
+                     "status": {"value": "ready", "label": "Ready"}}
+            return _list_response([other], next_url=f"{BRANCHES_URL}?page=2")
+        return _list_response([READY_BRANCH])
+
+    handler.session.get = _fake_get
+    handler.setup_branch_header()
+
+    assert len(calls) == 2  # pagination was followed
+    assert handler.session.headers["X-NetBox-Branch"] == "ab12cd34"
+
+
+def test_unknown_branch_schema_id_exits_without_setting_header():
+    handler = _handler(_Settings(branch_schema_id="zzzzzzzz"))
+    handler.session.get = lambda *a, **k: _list_response([READY_BRANCH])
+    with pytest.raises(SystemExit):
+        handler.setup_branch_header()
+    assert "X-NetBox-Branch" not in handler.session.headers
+
+
+@pytest.mark.parametrize("selector", [
+    {"branch_schema_id": "ab12cd34"},
+    {"branch_name": "my-feature-branch"},
+    {"branch_id": 7},
+])
+def test_branch_which_is_not_ready_exits_without_setting_header(selector):
+    merged_branch = dict(READY_BRANCH, status={"value": "merged", "label": "Merged"})
+    handler = _handler(_Settings(**selector))
+    if "branch_id" in selector:
+        handler.session.get = lambda *a, **k: _FakeResponse(payload=merged_branch)
+    else:
+        handler.session.get = lambda *a, **k: _list_response([merged_branch])
+    with pytest.raises(SystemExit):
+        handler.setup_branch_header()
+    assert "X-NetBox-Branch" not in handler.session.headers
 
 
 def test_branch_name_is_resolved_to_schema_id():
@@ -75,12 +139,12 @@ def test_branch_name_is_resolved_to_schema_id():
     def _fake_get(url, params=None, **kwargs):
         requested["url"] = url
         requested["params"] = params
-        return _FakeResponse(payload={"results": [{"id": 7, "name": "my-feature-branch", "schema_id": "ab12cd34"}]})
+        return _list_response([READY_BRANCH])
 
     handler.session.get = _fake_get
     handler.setup_branch_header()
 
-    assert requested["url"] == "https://netbox.example.com/api/plugins/branching/branches/"
+    assert requested["url"] == BRANCHES_URL
     assert requested["params"] == {"name": "my-feature-branch"}
     assert handler.session.headers["X-NetBox-Branch"] == "ab12cd34"
 
@@ -91,19 +155,18 @@ def test_branch_id_is_resolved_to_schema_id():
 
     def _fake_get(url, params=None, **kwargs):
         requested["url"] = url
-        assert params is None
-        return _FakeResponse(payload={"id": 7, "name": "my-feature-branch", "schema_id": "ab12cd34"})
+        return _FakeResponse(payload=READY_BRANCH)
 
     handler.session.get = _fake_get
     handler.setup_branch_header()
 
-    assert requested["url"] == "https://netbox.example.com/api/plugins/branching/branches/7/"
+    assert requested["url"] == f"{BRANCHES_URL}7/"
     assert handler.session.headers["X-NetBox-Branch"] == "ab12cd34"
 
 
 def test_unknown_branch_name_exits():
     handler = _handler(_Settings(branch_name="does-not-exist"))
-    handler.session.get = lambda *a, **k: _FakeResponse(payload={"results": []})
+    handler.session.get = lambda *a, **k: _list_response([])
     with pytest.raises(SystemExit):
         handler.setup_branch_header()
 
@@ -115,14 +178,38 @@ def test_missing_plugin_api_exits():
         handler.setup_branch_header()
 
 
+def test_forbidden_plugin_api_exits():
+    handler = _handler(_Settings(branch_id=7))
+    handler.session.get = lambda *a, **k: _FakeResponse(status_code=403, reason="Forbidden")
+    with pytest.raises(SystemExit):
+        handler.setup_branch_header()
+
+
+def test_unexpected_plugin_api_response_exits():
+    handler = _handler(_Settings(branch_schema_id="ab12cd34"))
+    handler.session.get = lambda *a, **k: _FakeResponse(status_code=500, reason="Server Error")
+    with pytest.raises(SystemExit):
+        handler.setup_branch_header()
+
+
+def test_branch_data_without_schema_id_exits():
+    handler = _handler(_Settings(branch_id=7))
+    payload = {"id": 7, "name": "my-feature-branch", "status": {"value": "ready", "label": "Ready"}}
+    handler.session.get = lambda *a, **k: _FakeResponse(payload=payload)
+    with pytest.raises(SystemExit):
+        handler.setup_branch_header()
+
+
 def test_caching_is_disabled_when_a_branch_is_used():
-    handler = _handler(_Settings(branch_schema_id="td5smq0f", use_caching=True))
+    handler = _handler(_Settings(branch_schema_id="ab12cd34", use_caching=True))
+    handler.session.get = lambda *a, **k: _list_response([READY_BRANCH])
     handler.setup_branch_header()
     assert handler.settings.use_caching is False
 
 
 def test_branch_header_does_not_touch_other_headers():
-    handler = _handler(_Settings(branch_schema_id="td5smq0f"))
+    handler = _handler(_Settings(branch_schema_id="ab12cd34"))
+    handler.session.get = lambda *a, **k: _list_response([READY_BRANCH])
     handler.setup_branch_header()
     assert handler.session.headers["Authorization"] == "Token 0123456789abcdef0123456789abcdef01234567"
     assert handler.session.headers["Content-Type"] == "application/json"
