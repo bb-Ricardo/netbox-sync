@@ -59,6 +59,7 @@ def installed_bay_names(context):
     ["PSU-1", "PSU-2"],
     ["PSU 1", "PSU 2"],
     ["Power Supply 1", "Power Supply 2"],
+    ["PSU Bay 1", "PSU Bay 2"],
 ])
 def test_supplies_are_installed_in_template_bays(psu_source, bay_names):
     for name in bay_names:
@@ -75,6 +76,23 @@ def test_supplies_are_installed_in_template_bays(psu_source, bay_names):
         slot = grab(port, "data.name").split(" ")[0][-1]
         assert grab(port, "data.module.data.module_bay.data.name") == \
             next(x for x in bay_names if x.endswith(slot))
+
+
+def test_hpe_supplies_are_installed_in_psu_bay_template_bays(psu_source):
+    # the HPE ProLiant DL360 Gen10 device type names its bays "PSU Bay 1" and "PSU Bay 2"
+    for name in ["PSU Bay 1", "PSU Bay 2"]:
+        template_bay(psu_source, name)
+
+    hpe_supplies = [{"name": "HpeServerPowerSupply", "bay": f"{number}", "type": "AC", "vendor": "HPE",
+                     "model": "865414-B21", "part_number": "866730-001", "serial": f"HPE-PSU-{number}",
+                     "capacity_in_watt": 800, "firmware": "1.00", "health_status": "OK",
+                     "operation_status": "Enabled"} for number in [1, 2]]
+
+    run(psu_source, *hpe_supplies)
+
+    assert sorted(grab(x, "data.name") for x in psu_source.inventory.get_all_items(NBModuleBay)) == \
+        ["PSU Bay 1", "PSU Bay 2"]
+    assert installed_bay_names(psu_source) == ["PSU Bay 1", "PSU Bay 2"]
 
 
 def test_zero_based_template_bays_are_shifted(psu_source):

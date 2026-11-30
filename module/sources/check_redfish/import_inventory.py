@@ -31,7 +31,7 @@ MODULE_BAY_NAME_HASH_LENGTH = 8
 
 # names of power supply bays as device type templates define them, e.g. "PSU1", "PSU-1", "PSU 1",
 # "PS1" or "Power Supply 1". The number is the slot.
-PSU_BAY_NAME_PATTERN = re.compile(r"^(?:psu|ps|power[\s_-]*supply)[\s_-]*(\d+)\b", re.IGNORECASE)
+PSU_BAY_NAME_PATTERN = re.compile(r"^(?:psu|ps|power[\s_-]*supply)(?:[\s_-]*bay)?[\s_-]*(\d+)\b", re.IGNORECASE)
 
 log = get_logger()
 
