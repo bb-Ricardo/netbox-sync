@@ -1489,12 +1489,15 @@ class VMWareHandler(SourceBase):
                     if isinstance(parent_folder_2, vim.Folder):
                         tag_objects.append(parent_folder_2)
         if not isinstance(obj, (vim.ClusterComputeResource, vim.ComputeResource)) and "cluster" in tag_source:
-            cluster = self.get_parent_object_by_class(obj, vim.ClusterComputeResource)
+            # a VM is organized in folders, its cluster is the one of the host it runs on
+            cluster_member = grab(obj, "runtime.host") if isinstance(obj, vim.VirtualMachine) else obj
+            cluster = self.get_parent_object_by_class(cluster_member, vim.ClusterComputeResource)
+            # a ClusterComputeResource is a ComputeResource too, so the single host 'cluster' of a
+            # standalone host is only looked up if the host is not part of a cluster
+            if cluster is None:
+                cluster = self.get_parent_object_by_class(cluster_member, vim.ComputeResource)
             if cluster is not None:
                 tag_objects.append(cluster)
-            single_cluster = self.get_parent_object_by_class(obj, vim.ComputeResource)
-            if single_cluster is not None:
-                tag_objects.append(single_cluster)
         if "datacenter" in tag_source:
             datacenter = self.get_parent_object_by_class(obj, vim.Datacenter)
             if datacenter is not None:
