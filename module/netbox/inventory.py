@@ -908,6 +908,10 @@ class NetBoxInventory:
                                        f"IP address will not marked as orphaned.")
                             continue
 
+                    # the prune delay starts now, also if NetBox refuses the update which adds the tag
+                    if netbox_handler.orphaned_tag not in this_object_tags:
+                        this_object.orphaned_in_this_run = True
+
                     this_object.add_tags(netbox_handler.orphaned_tag)
 
                     # set orphaned status on devices/VMs if configured
