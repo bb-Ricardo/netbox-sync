@@ -1049,6 +1049,11 @@ class NetBoxHandler:
 
                 days_since_last_update = (today - last_updated).days
 
+                # the prune delay starts when the object is tagged orphaned. If NetBox refused the
+                # update which tagged it in this run, last_updated is the date of an older change
+                if getattr(this_object, "orphaned_in_this_run", False) is True:
+                    days_since_last_update = 0
+
                 # it seems we need to delete this object
                 if last_updated is not None and days_since_last_update >= self.settings.prune_delay_in_days:
 
