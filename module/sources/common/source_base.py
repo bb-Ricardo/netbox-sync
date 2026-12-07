@@ -46,6 +46,22 @@ class SourceBase:
     def can_reassign_stale_ip(self, ip, device_vm_object):
         return False
 
+    def synced_by_this_source(self, netbox_object):
+        """
+        Whether netbox_object was synced by this source: it carries the synced tag and either
+        this source's tag or no tag of any configured source (an object tagged orphaned has
+        lost its source tag).
+        """
+
+        object_tags = netbox_object.get_tags()
+        if primary_tag_name not in object_tags:
+            return False
+
+        source_tags = [x.source_tag for x in getattr(self.inventory, "source_list", None) or list()]
+        other_source_tags = [x for x in source_tags if x != self.source_tag]
+
+        return not bool(set(object_tags).intersection(other_source_tags))
+
     @classmethod
     def implements(cls, source_type):
 
@@ -838,7 +854,16 @@ class SourceBase:
                       f"keeping the addresses currently assigned in NetBox")
             skip_ip_removal = True
 
+        # with no usable guest data the addresses are only kept, not seen. Unclaimed they are
+        # tagged orphaned and pruned after prune_delay_in_days, so claim the ones this source
+        # synced. An address of another source is left to it, a manual one is not taken over
+        guest_data_unknown = type(device_object) == NBVM and vmware_object is not None and \
+            (skip_ip_handling is True or skip_ip_removal is True)
+
         for current_ip in interface_object.get_ip_addresses():
+
+            if guest_data_unknown is True and self.synced_by_this_source(current_ip) is True:
+                current_ip.set_source(self)
 
             if skip_ip_handling is True or skip_ip_removal is True:
                 continue
