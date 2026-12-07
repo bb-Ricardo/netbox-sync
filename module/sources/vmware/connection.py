@@ -9,6 +9,7 @@
 
 import datetime
 import pprint
+import re
 import ssl
 from ipaddress import ip_address, ip_interface
 from urllib.parse import unquote
@@ -22,17 +23,19 @@ from packaging import version
 # noinspection PyUnresolvedReferences
 from pyVim import connect
 # noinspection PyUnresolvedReferences
-from pyVmomi import vim
+from pyVmomi import vim, vmodl
 # noinspection PyUnresolvedReferences
 from pyVmomi.VmomiSupport import VmomiJSONEncoder
 
 from module.sources.common.source_base import SourceBase
 from module.sources.vmware.config import VMWareConfig
+from module.sources.vmware.property_cache import PropertyCache
 from module.common.logging import get_logger, DEBUG3
 from module.common.misc import grab, dump, get_string_or_none, plural, quoted_split
 from module.common.support import normalize_mac_address
 from module.netbox.inventory import NetBoxInventory
 from module.netbox import *
+from module.netbox.object_classes import NetBoxMappings
 
 vsphere_automation_sdk_available = True
 try:
@@ -98,11 +101,29 @@ class VMWareHandler(SourceBase):
 
     source_type = "vmware"
 
-    recursion_level = 0
+    # how many levels of resource pools or folders are walked when building an object path,
+    # vCenter itself allows far fewer
+    object_path_max_depth = 20
+
+    # field lengths of the NetBox VM model (see NBVM.data_model), used to warn about
+    # names and descriptions vm_name_regex derives that NetBox would cut
+    vm_name_max_length = 64
+    vm_description_max_length = 200
+
+    # number of objects whose properties are requested from vCenter in one go. Bounds the memory
+    # the prefetched properties take, a VM 'config' with all its devices can be a few hundred KB.
+    prefetch_chunk_size = 250
 
     # internal vars
     session = None
     tag_session = None
+    property_cache = None
+
+    # instance UUIDs (lower case) of all VMs in this vCenter, read before the VMs are parsed. None if
+    # they could not be read: then no NetBox VM object is protected as another VM's object.
+    live_vm_uuids = None
+    # NetBox VM objects this run has given to a vCenter VM: object -> the VM's instance UUID (or name)
+    claimed_vms = None
 
     site_name = None
 
@@ -110,6 +131,18 @@ class VMWareHandler(SourceBase):
     # used for hosts where nothing better is known. None of these identify real hardware.
     unknown_hardware_identifiers = ["Default string", "NA", "N/A", "None", "Null", "oem", "o.e.m",
                                     "to be filled by o.e.m.", "Unknown", "Generic Vendor", "Generic Model"]
+
+    # NetBox interface types for Fibre Channel HBAs, keyed by the adapter port speed in Gbit
+    fc_hba_interface_types = {
+        1: "1gfc-sfp",
+        2: "2gfc-sfp",
+        4: "4gfc-sfp",
+        8: "8gfc-sfpp",
+        16: "16gfc-sfpp",
+        32: "32gfc-sfp28",
+        64: "64gfc-qsfpp",
+        128: "128gfc-qsfp28"
+    }
 
     def __init__(self, name=None):
 
@@ -154,6 +187,9 @@ class VMWareHandler(SourceBase):
 
         self.init_successful = True
 
+        # names of VMs skipped because their vCenter tags couldn't be read
+        self.objects_skipped_with_unknown_tags = list()
+
         # instantiate source specific vars
         self.network_data = {
             "vswitch": dict(),
@@ -165,7 +201,11 @@ class VMWareHandler(SourceBase):
         self.processed_host_names = dict()
         self.processed_vm_names = dict()
         self.processed_vm_uuid = list()
+        self.processed_vm_object_keys = set()
+        self.live_vm_uuids = None
+        self.claimed_vms = dict()
         self.object_cache = dict()
+        self.object_path_cache = dict()
         self.parsing_vms_the_first_time = True
         self.objects_to_reevaluate = list()
         self.parsing_objects_to_reevaluate = False
@@ -693,6 +733,17 @@ class VMWareHandler(SourceBase):
 
         """
         object_mapping = {
+            # nothing is synced from folders, their names, parents and tags are retrieved in one
+            # go here instead of one by one while walking up the inventory tree
+            "folder": {
+                "view_type": vim.Folder,
+                "view_handler": None
+            },
+            # the same for resource pools (and vApps), walked for VM resource pool paths
+            "resource pool": {
+                "view_type": vim.ResourcePool,
+                "view_handler": None
+            },
             "datacenter": {
                 "view_type": vim.Datacenter,
                 "view_handler": self.add_datacenter
@@ -744,6 +795,9 @@ class VMWareHandler(SourceBase):
                 log.error("Recreating session failed")
                 break
 
+            if self.property_cache is None or self.property_cache.stub is not self._sdk_instance._stub:
+                self.property_cache = PropertyCache.for_stub(self._sdk_instance._stub)
+
             view_data = {
                 "container": self.session.rootFolder,
                 "type": [view_details.get("view_type")],
@@ -768,7 +822,20 @@ class VMWareHandler(SourceBase):
                 self.parsing_vms_the_first_time = False
                 log.debug("Iterating over all virtual machines a second time ")
 
-            for obj in view_objects:
+                # VMs parsed in the first run are skipped by add_virtual_machine() anyway,
+                # don't request their properties again
+                view_objects = [x for x in view_objects
+                                if self.get_vmware_object_key(x) not in self.processed_vm_object_keys]
+
+            if view_name == "virtual machine":
+                self.live_vm_uuids = self.collect_vm_instance_uuids(container_view)
+
+            view_handler = view_details.get("view_handler")
+
+            for obj in self.iterate_prefetched(view_objects, view_details.get("view_type")):
+
+                if view_handler is None:
+                    continue
 
                 if log.level == DEBUG3:
                     try:
@@ -777,14 +844,23 @@ class VMWareHandler(SourceBase):
                         log.error(e)
 
                 # noinspection PyArgumentList
-                view_details.get("view_handler")(obj)
+                view_handler(obj)
 
             container_view.Destroy()
 
         self.parsing_objects_to_reevaluate = True
         log.info("Parsing objects which were marked to be reevaluated")
 
+        # request the properties of all objects to reevaluate in one go as well
+        prefetched_objects_to_reevaluate = dict()
+        for object_type in [vim.HostSystem, vim.VirtualMachine]:
+            objects = [x for x in self.objects_to_reevaluate if isinstance(x, object_type)]
+            for prefetched_obj in self.prefetch_properties(objects, object_type):
+                prefetched_objects_to_reevaluate[self.get_vmware_object_key(prefetched_obj)] = prefetched_obj
+
         for obj in self.objects_to_reevaluate:
+
+            obj = prefetched_objects_to_reevaluate.get(self.get_vmware_object_key(obj), obj)
 
             if isinstance(obj, vim.HostSystem):
                 self.add_host(obj)
@@ -792,6 +868,9 @@ class VMWareHandler(SourceBase):
                 self.add_virtual_machine(obj)
             else:
                 log.error(f"Unable to handle reevaluation of {obj} (type: {type(obj)})")
+
+        if self.property_cache is not None:
+            self.property_cache.evict(list(prefetched_objects_to_reevaluate.values()))
 
         self.update_basic_data()
 
@@ -846,6 +925,132 @@ class VMWareHandler(SourceBase):
             return True
 
         return value.lower() in [x.lower() for x in VMWareHandler.unknown_hardware_identifiers]
+
+    @staticmethod
+    def fc_hba_interface_type(speed, model=None):
+        """
+        Determine a NetBox interface type for a Fibre Channel host bus adapter.
+
+        The adapter model string is used first: the first "<n>G"/"<n>Gb" capability in
+        the model is taken, i.e. "QLE2700/QLE2800 32/64G SP/DP Fibre Channel Adapter"
+        yields 32. This keeps the NetBox type stable even when a port loses link and
+        reports speed 0. Only when the model gives no speed the live port speed reported
+        by vCenter is used (1, 2, 4, 8, 16, 32, 64 or 128 Gbit). If no speed can be
+        determined the type "other" is returned.
+
+        Parameters
+        ----------
+        speed: int, str
+            port speed in Gbit as reported by vCenter
+        model: str
+            adapter model string used to derive the speed
+
+        Returns
+        -------
+        str: a NetBox interface type
+        """
+
+        if isinstance(model, str):
+            speed_match = re.search(r"(\d+)(?:/\d+)*Gb?", model)
+            if speed_match is not None:
+                model_speed = int(speed_match.group(1))
+                if model_speed in VMWareHandler.fc_hba_interface_types:
+                    return VMWareHandler.fc_hba_interface_types[model_speed]
+
+        try:
+            speed = int(speed)
+        except (TypeError, ValueError):
+            speed = None
+
+        if speed in VMWareHandler.fc_hba_interface_types:
+            return VMWareHandler.fc_hba_interface_types[speed]
+
+        return "other"
+
+    @staticmethod
+    def fc_hba_wwn(port_wwn):
+        """
+        Convert a port WWN from the decimal notation vCenter reports to the colon
+        separated 16 hex digit notation NetBox expects.
+
+        Parameters
+        ----------
+        port_wwn: int, str
+            port world wide name in decimal notation
+
+        Returns
+        -------
+        str, None: "xx:xx:xx:xx:xx:xx:xx:xx" or None if no WWN was provided
+        """
+
+        if port_wwn is None:
+            return None
+
+        try:
+            port_wwn = int(port_wwn)
+        except (TypeError, ValueError):
+            return None
+
+        # pyVmomi reads an unset WWN as 0, which is no valid WWN
+        if port_wwn <= 0:
+            return None
+
+        hex_wwn = f"{port_wwn:016x}"
+
+        return ":".join(hex_wwn[i:i + 2] for i in range(0, 16, 2)).upper()
+
+    @classmethod
+    def fc_hba_ports(cls, host_bus_adapters, host_name=None):
+        """
+        Return the Fibre Channel HBAs of a host, one per port.
+
+        With FC-NVMe enabled ESXi lists every FC port twice: as a SCSI adapter and as an
+        NVMe adapter (storageProtocol "nvme") with the same PCI address and port WWN.
+        Of such a pair only the SCSI adapter is returned. An NVMe adapter without a SCSI
+        counterpart is kept.
+
+        Parameters
+        ----------
+        host_bus_adapters: list
+            the host's config.storageDevice.hostBusAdapter
+        host_name: str
+            name of the host, only used for logging
+
+        Returns
+        -------
+        list: Fibre Channel HBAs in the order vCenter reports them
+        """
+
+        ports = dict()
+        for hba in host_bus_adapters or list():
+
+            if not isinstance(hba, vim.host.FibreChannelHba):
+                continue
+
+            port_wwn = cls.fc_hba_wwn(grab(hba, "portWorldWideName"))
+
+            # adapters without a WWN are passed on as they are, the caller skips them
+            if port_wwn is None:
+                ports[id(hba)] = hba
+                continue
+
+            # both adapters of an FC-NVMe port share the PCI address and the port WWN
+            port = (port_wwn, grab(hba, "pci"))
+
+            current = ports.get(port)
+            if current is None:
+                ports[port] = hba
+                continue
+
+            if grab(current, "storageProtocol") == "nvme" and grab(hba, "storageProtocol") != "nvme":
+                ports[port], dropped = hba, current
+            else:
+                dropped = hba
+
+            log.debug2(f"FC HBA '{grab(dropped, 'device')}' of host '{host_name}' lists the same port "
+                       f"as '{grab(ports[port], 'device')}' (WWN {port_wwn}). Skipping")
+
+        return list(ports.values())
 
     def get_site_name(self, object_type, object_name, cluster_name=""):
         """
@@ -1030,7 +1235,7 @@ class VMWareHandler(SourceBase):
         objects_with_matching_macs = dict()
         matching_object = None
 
-        for interface in self.inventory.get_all_items(interface_typ):
+        for interface in self.inventory.get_index_candidates(interface_typ, "mac_address", mac_list):
 
             if grab(interface, "data.mac_address") in mac_list:
 
@@ -1136,7 +1341,7 @@ class VMWareHandler(SourceBase):
         if primary_ip6 is not None:
             primary_ip6 = str(primary_ip6).split("/")[0]
 
-        for device in self.inventory.get_all_items(object_type):
+        for device in self.inventory.get_primary_ip_candidates(object_type, [primary_ip4, primary_ip6]):
 
             if _matches_device_primary_ip(grab(device, "data.primary_ip4"), primary_ip4) is True:
                 log.debug2(f"Found existing host '{device.get_display_name()}' "
@@ -1159,41 +1364,64 @@ class VMWareHandler(SourceBase):
 
         Returns
         -------
-        tag_list: list
-            list of NBTag objets retrieved from vCenter for this object
+        tag_list: list, None
+            list of NBTag objets retrieved from vCenter for this object, None if the tags
+            couldn't be read: the object's tags are unknown, which is not the same as no tags
         """
         if obj is None:
-            return
+            return list()
 
         tag_list = list()
         if self.tag_session is not None:
 
-            # noinspection PyBroadException
-            try:
-                object_tag_ids = self.tag_session.tagging.TagAssociation.list_attached_tags(
-                    DynamicID(type=grab(obj, "_wsdlName"), id=grab(obj, "_moId")))
-            except Exception as e:
-                log.error(f"Unable to retrieve vCenter tags for '{obj.name}': {e}")
-                return
+            # the tags of parent objects (folders, clusters, datacenters) are requested for each
+            # VM and host, ask vCenter only once per object
+            attached_tags_cache = self.get_run_cache("attached_tags")
+            object_key = (grab(obj, "_wsdlName"), grab(obj, "_moId"))
+
+            object_tag_ids = attached_tags_cache.get(object_key)
+            if object_tag_ids is None:
+                # noinspection PyBroadException
+                try:
+                    object_tag_ids = self.tag_session.tagging.TagAssociation.list_attached_tags(
+                        DynamicID(type=object_key[0], id=object_key[1]))
+                except Exception as e:
+                    log.error(f"Unable to retrieve vCenter tags for '{obj.name}': {e}")
+                    return None
+
+                attached_tags_cache[object_key] = object_tag_ids
+
+            # vCenter tags and categories by id: most objects share a few hundred tags, so each
+            # is fetched once per run (per source) instead of once per object it's attached to
+            tag_cache = self.__dict__.setdefault("_tag_cache", dict())
+            tag_category_name_cache = self.__dict__.setdefault("_tag_category_name_cache", dict())
 
             for tag_id in object_tag_ids:
 
                 # noinspection PyBroadException
                 try:
-                    tag = self.tag_session.tagging.Tag.get(tag_id)  # store the object
+                    tag = tag_cache.get(tag_id)
+                    if tag is None:
+                        tag = self.tag_session.tagging.Tag.get(tag_id)  # store the object
+                        tag_cache[tag_id] = tag
                     tag_name = tag.name
                     tag_description = tag.description
                 except Exception as e:
                     log.error(f"Unable to retrieve vCenter tag '{tag_id}' for '{obj.name}': {e}")
-                    continue  # skip tag entirely if basic fetch fails
+                    return None
 
                 category_name = None
                 if bool(self.settings.tag_name_include_category) is True:
                     # noinspection PyBroadException
                     try:
-                        category_name = self.tag_session.tagging.Category.get(tag.category_id).name
+                        category_name = tag_category_name_cache.get(tag.category_id)
+                        if category_name is None:
+                            category_name = self.tag_session.tagging.Category.get(tag.category_id).name
+                            tag_category_name_cache[tag.category_id] = category_name
                     except Exception as e:
-                        log.debug(f"Unable to retrieve category of vCenter tag '{tag_name}': {e}")
+                        # without its category the tag would get another name in NetBox
+                        log.error(f"Unable to retrieve category of vCenter tag '{tag_name}' for '{obj.name}': {e}")
+                        return None
 
                 if tag_name is not None:
                     if tag_description is not None and len(f"{tag_description}") > 0:
@@ -1222,14 +1450,16 @@ class VMWareHandler(SourceBase):
 
         Returns
         -------
-        tag_list: list
-            a list of NBTag objets retrieved from vCenter for this object
+        tag_list: list, None
+            a list of NBTag objets retrieved from vCenter for this object, None if one of the
+            tag lookups failed: the object's tags are unknown for this run
         """
 
         if obj is None:
-            return
+            return list()
 
-        tag_list = list()
+        # the object itself and/or its parents, depending on the tag source setting
+        tag_objects = list()
 
         if isinstance(obj, (vim.ClusterComputeResource, vim.ComputeResource)):
             tag_source = self.settings.cluster_tag_source
@@ -1241,32 +1471,44 @@ class VMWareHandler(SourceBase):
             raise ValueError(f"Tags for '{grab(obj, '_wsdlName')}' are not supported")
 
         if tag_source is None or self.tag_session is None:
-            return tag_list
+            return list()
 
-        log.debug2(f"Collecting tags for {obj.name}")
+        log.debug2(f"Collecting tags for {self.get_object_name(obj)}")
 
         if "object" in tag_source:
-            tag_list.extend(self.get_vmware_object_tags(obj))
+            tag_objects.append(obj)
         if "parent_folder_1" in tag_source or "parent_folder_2" in tag_source:
             parent_folder_1 = self.get_parent_object_by_class(obj, vim.Folder)
             if parent_folder_1 is not None:
                 if "parent_folder_1" in tag_source:
-                    tag_list.extend(self.get_vmware_object_tags(parent_folder_1))
+                    tag_objects.append(parent_folder_1)
                 if "parent_folder_2" in tag_source:
-                    parent_folder_2 = self.get_parent_object_by_class(obj, vim.Folder)
-                    if parent_folder_2 is not None:
-                        tag_list.extend(self.get_vmware_object_tags(parent_folder_2))
+                    # the folder parent_folder_1 is organized in. Above the top folder of a datacenter
+                    # is the datacenter itself, which is not a folder
+                    parent_folder_2 = self.get_cached_property(parent_folder_1, "parent")
+                    if isinstance(parent_folder_2, vim.Folder):
+                        tag_objects.append(parent_folder_2)
         if not isinstance(obj, (vim.ClusterComputeResource, vim.ComputeResource)) and "cluster" in tag_source:
-            cluster = self.get_parent_object_by_class(obj, vim.ClusterComputeResource)
+            # a VM is organized in folders, its cluster is the one of the host it runs on
+            cluster_member = grab(obj, "runtime.host") if isinstance(obj, vim.VirtualMachine) else obj
+            cluster = self.get_parent_object_by_class(cluster_member, vim.ClusterComputeResource)
+            # a ClusterComputeResource is a ComputeResource too, so the single host 'cluster' of a
+            # standalone host is only looked up if the host is not part of a cluster
+            if cluster is None:
+                cluster = self.get_parent_object_by_class(cluster_member, vim.ComputeResource)
             if cluster is not None:
-                tag_list.extend(self.get_vmware_object_tags(cluster))
-            single_cluster = self.get_parent_object_by_class(obj, vim.ComputeResource)
-            if single_cluster is not None:
-                tag_list.extend(self.get_vmware_object_tags(single_cluster))
+                tag_objects.append(cluster)
         if "datacenter" in tag_source:
             datacenter = self.get_parent_object_by_class(obj, vim.Datacenter)
             if datacenter is not None:
-                tag_list.extend(self.get_vmware_object_tags(datacenter))
+                tag_objects.append(datacenter)
+
+        tag_list = list()
+        for tag_object in tag_objects:
+            object_tags = self.get_vmware_object_tags(tag_object)
+            if object_tags is None:
+                return None
+            tag_list.extend(object_tags)
 
         return tag_list
 
@@ -1302,9 +1544,10 @@ class VMWareHandler(SourceBase):
 
         # add basic host data to device
         if object_type == "dcim.device":
-            num_cpu_cores = grab(obj, "summary.hardware.numCpuCores")
-            cpu_model = grab(obj, "summary.hardware.cpuModel")
-            memory_size = grab(obj, "summary.hardware.memorySize")
+            host_hardware = grab(obj, "summary.hardware")
+            num_cpu_cores = grab(host_hardware, "numCpuCores")
+            cpu_model = grab(host_hardware, "cpuModel")
+            memory_size = grab(host_hardware, "memorySize")
 
             if num_cpu_cores is not None:
                 custom_field = self.add_update_custom_field({
@@ -1353,11 +1596,22 @@ class VMWareHandler(SourceBase):
                 return_custom_fields[grab(custom_field, "data.name")] = guest_hostname
 
             else:
-                log.debug2(f"VM '{grab(obj, 'name')}' guest hostname not reported by VMware Tools "
+                log.debug2(f"VM '{self.get_object_name(obj)}' guest hostname not reported by VMware Tools "
                            "(not installed, not running or no data available yet). Keeping current "
                            f"value of custom field '{guest_hostname_field_name}' untouched.")
 
-        field_definition = {grab(k, "key"): grab(k, "name") for k in grab(obj, "availableField", fallback=list())}
+        # the custom attribute definitions are the same for all objects of a type,
+        # request them only once per type and only if there are custom values to label
+        field_definition = dict()
+        if len(custom_value) > 0:
+            field_definition_cache = self.get_run_cache("custom_field_definitions")
+            object_wsdl_name = grab(obj, "_wsdlName")
+            field_definition = field_definition_cache.get(object_wsdl_name)
+            if field_definition is None:
+                field_definition = {grab(k, "key"): grab(k, "name")
+                                    for k in grab(obj, "availableField", fallback=list())}
+                if object_wsdl_name is not None:
+                    field_definition_cache[object_wsdl_name] = field_definition
 
         for obj_custom_field in custom_value:
             key = grab(obj_custom_field, "key")
@@ -1390,6 +1644,8 @@ class VMWareHandler(SourceBase):
 
         for custom_object_attribute in custom_object_attributes:
 
+            # read with grab(), which walks list indexes and managed objects like guest.net.0.ipAddress,
+            # on top of the properties retrieved in bulk
             attribute_data = grab(obj, custom_object_attribute, fallback="NOT FOUND")
 
             if attribute_data == "NOT FOUND":
@@ -1479,16 +1735,118 @@ class VMWareHandler(SourceBase):
 
             return resolved_name
 
+    def collect_vm_instance_uuids(self, container_view):
+        """
+        Read the instance UUIDs of all VMs in a vCenter view with one property collector request.
+
+        Parameters
+        ----------
+        container_view: vim.view.ContainerView
+            a view of all virtual machines
+
+        Returns
+        -------
+        set, None: the instance UUIDs in lower case, None if vCenter's answer could not be read
+        """
+
+        collector_class = vmodl.query.PropertyCollector
+        filter_spec = collector_class.FilterSpec(
+            objectSet=[collector_class.ObjectSpec(
+                obj=container_view, skip=True,
+                selectSet=[collector_class.TraversalSpec(name="traverseView", path="view", skip=False,
+                                                         type=vim.view.ContainerView)])],
+            propSet=[collector_class.PropertySpec(type=vim.VirtualMachine, pathSet=["config.instanceUuid"],
+                                                  all=False)])
+
+        vm_uuids = set()
+        try:
+            collector = self.session.propertyCollector
+            result = collector.RetrievePropertiesEx([filter_spec], collector_class.RetrieveOptions())
+            while result is not None:
+                for vm_properties in result.objects or list():
+                    for vm_property in vm_properties.propSet or list():
+                        if get_string_or_none(vm_property.val) is not None:
+                            vm_uuids.add(str(vm_property.val).lower())
+                if not result.token:
+                    break
+                result = collector.ContinueRetrievePropertiesEx(result.token)
+        except Exception as e:
+            log.warning(f"Unable to read the instance UUIDs of all VMs: {e}. VMs will be matched to "
+                        f"NetBox objects without them, a VM can take another VM's object.")
+            return None
+
+        log.debug2(f"vCenter reported {len(vm_uuids)} VM instance UUIDs")
+
+        return vm_uuids
+
+    def vm_object_belongs_to_another_vm(self, vm_object, object_data, matched_by):
+        """
+        Check if a NetBox VM object found by MAC or primary IP address belongs to another VM.
+
+        It does if its serial is the instance UUID of another VM which still exists in this vCenter
+        (e.g. a replacement VM got the IP address of the VM it replaces, and the old VM was renamed),
+        or if this run has already given the object to another VM. The second check also covers
+        objects without a serial and runs in which the instance UUIDs couldn't be read.
+
+        A match by name and cluster is not checked: refusing it would only make the VM a second
+        object with the same name in the cluster, which NetBox rejects.
+
+        Parameters
+        ----------
+        vm_object: NBVM, None
+            the NetBox VM object which was found
+        object_data: dict
+            data of the vCenter VM, 'serial' is its instance UUID
+        matched_by: str
+            how the object was found, for the log
+
+        Returns
+        -------
+        bool: True if the object must not be used for this VM
+        """
+
+        if vm_object is None:
+            return False
+
+        vm_uuid = get_string_or_none(object_data.get("serial"))
+        vm_uuid = vm_uuid.lower() if vm_uuid is not None else None
+        object_serial = get_string_or_none(grab(vm_object, "data.serial"))
+        object_serial = object_serial.lower() if object_serial is not None else None
+
+        vm_name = object_data.get("name")
+        object_name = vm_object.get_display_name(including_second_key=True)
+
+        if self.live_vm_uuids is not None and object_serial is not None and object_serial != vm_uuid and \
+                object_serial in self.live_vm_uuids:
+            log.warning(f"VM '{vm_name}' matches {vm_object.name} '{object_name}' by {matched_by}, but that "
+                        f"object belongs to another VM in this vCenter (instance UUID {object_serial}). "
+                        f"Not using it for '{vm_name}'.")
+            return True
+
+        claimed_by = (self.claimed_vms or dict()).get(vm_object)
+        if claimed_by is not None and claimed_by != (vm_uuid or vm_name):
+            log.warning(f"VM '{vm_name}' matches {vm_object.name} '{object_name}' by {matched_by}, but that "
+                        f"object was already used for another VM in this run ({claimed_by}). "
+                        f"Not using it for '{vm_name}'.")
+            return True
+
+        return False
+
     def add_device_vm_to_inventory(self, object_type, object_data, pnic_data=None, vnic_data=None,
-                                   nic_ips=None, p_ipv4=None, p_ipv6=None, vmware_object=None, disk_data=None):
+                                   nic_ips=None, p_ipv4=None, p_ipv6=None, vmware_object=None, disk_data=None,
+                                   fc_hba_data=None, vcenter_tags_unknown=False):
         """
         Add/update device/VM object in inventory based on gathered data.
 
         Try to find object first based on the object data, interface MAC addresses and primary IPs.
             1. try to find by name and cluster/site
-            2. try to find by mac addresses interfaces
+            2. try to find by mac addresses interfaces (ESXi host: unless 'disable_host_mac_matching' is set)
             3. try to find by serial number (1st) or asset tag (2nd) (ESXi host)
             4. try to find by primary IP
+
+        A VM doesn't take a NetBox object by MAC or primary IP address if it belongs to another VM:
+        its serial is the instance UUID of another VM in this vCenter, or another VM got it earlier
+        in this run.
 
         IP addresses for each interface are added here as well. First they will be checked and added
         if all checks pass. For each IP address a matching IP prefix will be searched for. First we
@@ -1543,6 +1901,8 @@ class VMWareHandler(SourceBase):
             vmware object to pass on to 'add_update_interface' method to set up reevaluation
         disk_data: list
             data of discs which belong to a VM
+        fc_hba_data: dict
+            data of Fibre Channel host bus adapter interfaces, interface name as key
 
         Returns
         -------
@@ -1579,6 +1939,10 @@ class VMWareHandler(SourceBase):
 
             log.debug2("Matching VMs by MAC address is disabled via 'match_vm_by_mac_address'. Skipping.")
 
+        elif object_type == NBDevice and self.settings.disable_host_mac_matching is True:
+
+            log.debug2("Matching hosts by MAC address is disabled via 'disable_host_mac_matching'. Skipping.")
+
         else:
 
             log.debug2(f"No exact match found. Trying to find {object_type.name} based on MAC addresses")
@@ -1589,6 +1953,10 @@ class VMWareHandler(SourceBase):
             nic_macs = [x.get("mac_address") for x in mac_source_data.values()]
 
             device_vm_object = self.get_object_based_on_macs(object_type, nic_macs)
+
+            if object_type == NBVM and \
+                    self.vm_object_belongs_to_another_vm(device_vm_object, object_data, "MAC address"):
+                device_vm_object = None
 
         # look for devices with same serial or asset tag
         if object_type == NBDevice:
@@ -1626,6 +1994,10 @@ class VMWareHandler(SourceBase):
 
             device_vm_object = self.get_object_based_on_primary_ip(object_type, p_ipv4, p_ipv6)
 
+            if object_type == NBVM and \
+                    self.vm_object_belongs_to_another_vm(device_vm_object, object_data, "primary IP address"):
+                device_vm_object = None
+
         if device_vm_object is None:
             object_name = object_data.get(object_type.primary_key)
             log.debug(f"No existing {object_type.name} object for {object_name}. Creating a new {object_type.name}.")
@@ -1640,6 +2012,19 @@ class VMWareHandler(SourceBase):
             if object_type == NBVM and self.settings.overwrite_vm_platform is False and \
                     object_data.get("platform") is not None:
                 del object_data["platform"]
+
+            # keep the tenant which is already set on the existing NetBox VM. When it is the
+            # resolved one anyway the reference stays, so the tenant object keeps its source.
+            existing_tenant = grab(device_vm_object, "data.tenant")
+            if isinstance(existing_tenant, dict):
+                existing_tenant_name = existing_tenant.get("name")
+            else:
+                existing_tenant_name = grab(existing_tenant, "data.name")
+
+            if object_type == NBVM and self.settings.overwrite_vm_tenant is False and \
+                    object_data.get("tenant") is not None and existing_tenant is not None and \
+                    existing_tenant_name != object_data["tenant"].get("name"):
+                del object_data["tenant"]
 
             if object_type == NBDevice and self.settings.overwrite_device_platform is False and \
                     object_data.get("platform") is not None:
@@ -1663,6 +2048,11 @@ class VMWareHandler(SourceBase):
 
             device_vm_object.update(data=object_data, source=self)
 
+        # no other VM can have this object in this run
+        if object_type == NBVM and self.claimed_vms is not None:
+            vm_uuid = get_string_or_none(object_data.get("serial"))
+            self.claimed_vms[device_vm_object] = vm_uuid.lower() if vm_uuid is not None else object_data.get("name")
+
         # add object to cache
         self.add_object_to_cache(vmware_object, device_vm_object)
 
@@ -1682,7 +2072,8 @@ class VMWareHandler(SourceBase):
         # verify if source tags have been removed from object.
         new_object_tags = list(map(NetBoxObject.extract_tag_name, object_data.get("tags", list())))
 
-        for object_tag in device_vm_object.data.get("tags", list()):
+        # the vCenter tags couldn't be read in this run, keep the tags synced in previous runs
+        for object_tag in [] if vcenter_tags_unknown is True else device_vm_object.data.get("tags", list()):
 
             if not f'{object_tag.data.get("description")}'.startswith(primary_tag_name):
                 continue
@@ -1741,6 +2132,8 @@ class VMWareHandler(SourceBase):
             interface_exclude_filter = self.settings.vm_interface_exclude_filter
         else:
             nic_data = {**pnic_data, **vnic_data}
+            if fc_hba_data:
+                nic_data = {**nic_data, **fc_hba_data}
             interface_exclude_filter = self.settings.host_interface_exclude_filter
 
         # exclude discovered interfaces which match the exclude filter
@@ -1783,6 +2176,16 @@ class VMWareHandler(SourceBase):
                     del int_data["name"]
                 if object_type == NBVM and self.settings.overwrite_vm_interface_name is False:
                     del int_data["name"]
+
+                # vCenter derives the pNIC type from the current link speed only. Keep a physical type
+                # set by a source which knows the hardware (i.e. check_redfish) if configured.
+                if object_type == NBDevice and self.settings.overwrite_host_interface_type is False:
+                    current_type = grab(nic_object_dict.get(int_name), "data.type")
+                    # NetBox returns choice fields as {"value": ..., "label": ...}
+                    if isinstance(current_type, dict):
+                        current_type = current_type.get("value")
+                    if current_type not in [None, "virtual", "bridge", "lag", "other"]:
+                        int_data.pop("type", None)
 
             # add/update interface with retrieved data
             nic_object, ip_address_objects = self.add_update_interface(nic_object_dict.get(int_name), device_vm_object,
@@ -1841,34 +2244,340 @@ class VMWareHandler(SourceBase):
 
         return device_vm_object, interface_objects
 
+    def get_run_cache(self, name):
+        """
+        Return a dict which caches vCenter data for the duration of this run. Reading a property of a
+        pyVmomi managed object is a round trip to vCenter, the caches avoid asking for the same data
+        again and again (parents and names of clusters, folders and datacenters, tag definitions, ...).
+
+        The caches are created on first use, handlers which were built without running __init__
+        (as the unit tests do) get them as well.
+
+        Parameters
+        ----------
+        name: str
+            name of the cache
+
+        Returns
+        -------
+        dict: the cache
+        """
+
+        caches = self.__dict__.setdefault("_run_caches", dict())
+
+        return caches.setdefault(name, dict())
+
+    @staticmethod
+    def get_vmware_object_key(obj):
+        """
+        Return a key which identifies a vCenter managed object without a round trip to vCenter
+
+        Parameters
+        ----------
+        obj: pyVmomi managed object
+
+        Returns
+        -------
+        tuple, None: type name and managed object id or None if obj is not a managed object
+        """
+
+        object_id = getattr(obj, "_moId", None)
+
+        if object_id is None:
+            return None
+
+        return obj.__class__.__name__, object_id
+
+    def get_object_name(self, obj):
+        """
+        Return the name of a vCenter managed object. The name is only requested once per object and run.
+
+        Parameters
+        ----------
+        obj: pyVmomi managed object
+
+        Returns
+        -------
+        str, None: name of the object
+        """
+
+        return self.get_cached_property(obj, "name")
+
+    def get_cached_property(self, obj, property_name):
+        """
+        Return a top level property of a vCenter managed object which doesn't change during a run, like
+        its name, parent or resource pool. It is only requested once per object and run.
+
+        Parameters
+        ----------
+        obj: pyVmomi managed object
+        property_name: str
+            name of the property
+
+        Returns
+        -------
+        the value of the property, None if it can't be read
+        """
+
+        object_key = self.get_vmware_object_key(obj)
+
+        if object_key is None:
+            return grab(obj, property_name)
+
+        property_cache = self.get_run_cache(f"property:{property_name}")
+
+        if object_key not in property_cache:
+            property_cache[object_key] = grab(obj, property_name)
+
+        return property_cache[object_key]
+
+    def get_prefetch_paths(self, object_type):
+        """
+        Return the property paths which are retrieved in bulk for objects of a type. These have to
+        cover what the add_* handlers read, anything else is requested object by object. Custom object
+        attribute paths are not part of it, they are read with grab() from these properties.
+
+        Parameters
+        ----------
+        object_type: type
+            pyVmomi type of the objects
+
+        Returns
+        -------
+        list: the paths the handlers need
+        """
+
+        if object_type is vim.VirtualMachine:
+            paths = ["name", "parent", "config", "runtime", "guest", "resourcePool"]
+        elif object_type is vim.HostSystem:
+            # the whole 'config' of a host is about 1 MB, only its network part is needed
+            paths = ["name", "parent", "summary", "configManager", "config.network"]
+            if self.settings.sync_host_fc_adapters is True:
+                paths.append("config.storageDevice.hostBusAdapter")
+        elif object_type is vim.dvs.DistributedVirtualPortgroup:
+            paths = ["key", "name", "config"]
+        else:
+            paths = ["name", "parent"]
+
+        if object_type in [vim.VirtualMachine, vim.HostSystem] and self.settings.sync_custom_attributes is True:
+            paths.append("customValue")
+
+        return paths
+
+    def prefetch_properties(self, objects, object_type):
+        """
+        Retrieve the properties of objects from vCenter in bulk, see get_prefetch_paths()
+
+        Parameters
+        ----------
+        objects: list
+            managed objects of type 'object_type'
+        object_type: type
+            pyVmomi type of the objects
+
+        Returns
+        -------
+        list: the objects in the same order, bound to the property cache. If the properties could not be
+              retrieved the objects are returned as they are and read their properties one by one.
+        """
+
+        if self.property_cache is None or len(objects) == 0:
+            return objects
+
+        paths = self.get_prefetch_paths(object_type)
+
+        prefetched_objects = list()
+        for start in range(0, len(objects), self.prefetch_chunk_size):
+            chunk = objects[start:start + self.prefetch_chunk_size]
+
+            try:
+                prefetched_objects.extend(self.property_cache.prefetch(self.session, chunk, object_type, paths))
+            except Exception as e:
+                log.warning(f"Unable to retrieve properties of {len(chunk)} {object_type.__name__} "
+                            f"objects in bulk, requesting them one by one: {e}")
+                prefetched_objects.extend(chunk)
+
+        return prefetched_objects
+
+    def iterate_prefetched(self, objects, object_type):
+        """
+        Yield the objects in order after their properties (and tags) were retrieved in bulk, a chunk of
+        prefetch_chunk_size objects at a time. The properties of a chunk are dropped once the next chunk
+        is requested.
+
+        Parameters
+        ----------
+        objects: list
+            managed objects of type 'object_type'
+        object_type: type
+            pyVmomi type of the objects
+        """
+
+        for start in range(0, len(objects), self.prefetch_chunk_size):
+            chunk = self.prefetch_properties(objects[start:start + self.prefetch_chunk_size], object_type)
+
+            if self.vmware_object_tags_needed(object_type):
+                self.prefetch_vmware_object_tags(chunk)
+
+            yield from chunk
+
+            if self.property_cache is not None:
+                self.property_cache.evict(chunk)
+
+    def get_prefetched_value(self, obj, path, fallback=None):
+        """
+        Return a property of an object by its property path. Uses the prefetched value if the path was
+        retrieved in bulk, otherwise reads the property from vCenter.
+
+        Parameters
+        ----------
+        obj: pyVmomi managed object
+            object to read the property of
+        path: str
+            '.' separated property path
+        fallback:
+            returned if the property has no value
+
+        Returns
+        -------
+        the value of the property or fallback
+        """
+
+        if self.property_cache is not None:
+            found, value = self.property_cache.get(obj, path)
+            if found is True:
+                return value if value is not None else fallback
+
+        return grab(obj, path, fallback=fallback)
+
+    def vmware_object_tags_needed(self, object_type):
+        """
+        Check if vCenter tags of objects of this type are needed with the configured tag sources
+
+        Parameters
+        ----------
+        object_type: type
+            pyVmomi type of the objects
+
+        Returns
+        -------
+        bool: True if tags of this object type are synced
+        """
+
+        if self.tag_session is None:
+            return False
+
+        tag_sources = {
+            "cluster": self.settings.cluster_tag_source or list(),
+            "host": self.settings.host_tag_source or list(),
+            "vm": self.settings.vm_tag_source or list()
+        }
+
+        if object_type is vim.VirtualMachine:
+            return "object" in tag_sources["vm"]
+        if object_type is vim.HostSystem:
+            return "object" in tag_sources["host"]
+        if object_type in [vim.ClusterComputeResource, vim.ComputeResource]:
+            return "object" in tag_sources["cluster"] or \
+                any("cluster" in x for x in [tag_sources["host"], tag_sources["vm"]])
+        if object_type is vim.Datacenter:
+            return any("datacenter" in x for x in tag_sources.values())
+        if object_type is vim.Folder:
+            return any("parent_folder_1" in x or "parent_folder_2" in x for x in tag_sources.values())
+
+        return False
+
+    def prefetch_vmware_object_tags(self, objects):
+        """
+        Retrieve the tags attached to a list of objects with one request and store them in the cache
+        get_vmware_object_tags() reads from. Objects stay uncached if the request fails, their tags are
+        then requested one by one.
+
+        Parameters
+        ----------
+        objects: list
+            pyVmomi managed objects
+        """
+
+        if self.tag_session is None or len(objects) == 0:
+            return
+
+        attached_tags_cache = self.get_run_cache("attached_tags")
+
+        object_keys = list()
+        for obj in objects:
+            object_key = (grab(obj, "_wsdlName"), grab(obj, "_moId"))
+            if None not in object_key and object_key not in attached_tags_cache:
+                object_keys.append(object_key)
+
+        if len(object_keys) == 0:
+            return
+
+        # noinspection PyBroadException
+        try:
+            attached_tags = self.tag_session.tagging.TagAssociation.list_attached_tags_on_objects(
+                [DynamicID(type=object_type, id=object_id) for object_type, object_id in object_keys])
+        except Exception as e:
+            log.debug(f"Unable to retrieve vCenter tags of {len(object_keys)} objects at once, "
+                      f"requesting them object by object: {e}")
+            return
+
+        # objects without tags are not part of the answer
+        requested_tags = {object_key: list() for object_key in object_keys}
+
+        for object_tags in attached_tags or list():
+            object_key = (grab(object_tags, "object_id.type"), grab(object_tags, "object_id.id"))
+            if object_key in requested_tags:
+                requested_tags[object_key] = list(grab(object_tags, "tag_ids", fallback=list()))
+
+        attached_tags_cache.update(requested_tags)
+
+    def get_vmware_guest_info(self, vmware_object):
+        """
+        Return the guest info of the VM which is currently parsed by add_virtual_machine() without
+        asking vCenter again, other objects are passed on to SourceBase.get_vmware_guest_info().
+        """
+
+        object_key = self.get_vmware_object_key(vmware_object)
+        guest_info_cache = self.get_run_cache("vm_guest")
+
+        if object_key is not None and object_key in guest_info_cache:
+            return guest_info_cache[object_key]
+
+        return super().get_vmware_guest_info(vmware_object)
+
     def get_parent_object_by_class(self, obj, object_class_to_find):
+        """
+        Walk up the vCenter inventory tree until an object of the requested class is found.
+        The parent of each object is only requested once per run.
+
+        Parameters
+        ----------
+        obj: pyVmomi managed object
+            object to start with, returned itself if it is of the requested class
+        object_class_to_find: type
+            the pyVmomi class to find
+
+        Returns
+        -------
+        pyVmomi managed object, None: the found object or None if there is none
+        """
 
         if obj is None or object_class_to_find is None:
             return
 
-        if isinstance(obj, object_class_to_find):
-            self.recursion_level = 0
-            return obj
-
         max_recursion = 20
-        while True:
-            if self.recursion_level >= max_recursion:
-                self.recursion_level = 0
+        for _ in range(max_recursion + 1):
+
+            if isinstance(obj, object_class_to_find):
+                return obj
+
+            obj = self.get_cached_property(obj, "parent")
+
+            if obj is None:
                 return None
 
-            # noinspection PyBroadException
-            try:
-                parent = obj.parent
-            except Exception:
-                self.recursion_level = 0
-                return None
-
-            if isinstance(parent, object_class_to_find):
-                self.recursion_level = 0
-                return parent
-
-            self.recursion_level += 1
-            return self.get_parent_object_by_class(parent, object_class_to_find)
+        return None
 
     def add_object_to_cache(self, vm_object, netbox_object):
 
@@ -1905,6 +2614,311 @@ class VMWareHandler(SourceBase):
             return
 
         return self.object_cache[vm_class_name].get(vm_object_id)
+
+    def add_object_paths_to_cache(self, vm_object, path_data):
+        """
+        Store computed vCenter inventory paths for a managed object so repeated
+        lookups don't have to walk the inventory tree again.
+
+        Parameters
+        ----------
+        vm_object: vim.ManagedEntity
+            vCenter object the paths belong to
+        path_data: dict
+            path name as key and the path itself as value
+        """
+
+        if vm_object is None or not isinstance(path_data, dict):
+            return
+
+        # noinspection PyBroadException
+        try:
+            vm_class_name = vm_object.__class__.__name__
+            # noinspection PyProtectedMember
+            vm_object_id = vm_object._GetMoId()
+        except Exception:
+            return
+
+        if self.object_path_cache.get(vm_class_name) is None:
+            self.object_path_cache[vm_class_name] = dict()
+
+        if self.object_path_cache[vm_class_name].get(vm_object_id) is None:
+            self.object_path_cache[vm_class_name][vm_object_id] = dict()
+
+        self.object_path_cache[vm_class_name][vm_object_id].update(path_data)
+
+    def get_object_path_from_cache(self, vm_object, path_name):
+        """
+        Return a cached vCenter inventory path of a managed object.
+
+        Parameters
+        ----------
+        vm_object: vim.ManagedEntity
+            vCenter object to look the path up for
+        path_name: str
+            name of the path to look up
+
+        Returns
+        -------
+        str, None: the cached path if present, otherwise None
+        """
+
+        if vm_object is None or path_name is None:
+            return
+
+        # noinspection PyBroadException
+        try:
+            vm_class_name = vm_object.__class__.__name__
+            # noinspection PyProtectedMember
+            vm_object_id = vm_object._GetMoId()
+        except Exception:
+            return
+
+        if self.object_path_cache.get(vm_class_name) is None:
+            return
+
+        object_paths = self.object_path_cache[vm_class_name].get(vm_object_id)
+
+        if object_paths is None:
+            return
+
+        return object_paths.get(path_name)
+
+    def get_resource_pool_path(self, vm):
+        """
+        Return the resource pool path of a VM as "Parent/Child".
+
+        The pool hierarchy is walked up starting at the VM's resource pool until the
+        cluster root resource pool is reached, the pool whose parent is the cluster
+        itself (vCenter names it "Resources"). The root pool itself is excluded from
+        the path. A VM placed directly in the
+        cluster root pool therefore gets an empty path.
+
+        Parameters
+        ----------
+        vm: vim.VirtualMachine
+            virtual machine object to get the resource pool path for
+
+        Returns
+        -------
+        str, None: resource pool path if the VM has a resource pool assigned,
+                   otherwise None (i.e. for template VMs)
+        """
+
+        if self.get_cached_property(vm, "resourcePool") is None:
+            return None
+
+        cached_path = self.get_object_path_from_cache(vm, "resource_pool_path")
+        if cached_path is not None:
+            return cached_path
+
+        path_parts = list()
+        pool = self.get_cached_property(vm, "resourcePool")
+
+        # walk up the pool hierarchy, the cluster root pool ends the walk: it is the pool whose
+        # parent is the cluster itself rather than another pool (vCenter names it "Resources",
+        # but a child pool may carry that name too)
+        while pool is not None and len(path_parts) < self.object_path_max_depth:
+            if not isinstance(self.get_cached_property(pool, "parent"), vim.ResourcePool):
+                break
+
+            pool_name = get_string_or_none(self.get_object_name(pool))
+            if pool_name is None:
+                break
+
+            path_parts.append(pool_name)
+            pool = self.get_cached_property(pool, "parent")
+
+        if pool is not None and isinstance(self.get_cached_property(pool, "parent"), vim.ResourcePool):
+            log.warning(f"Resource pool hierarchy of VM '{get_string_or_none(self.get_object_name(vm))}' is deeper "
+                        f"than {self.object_path_max_depth} levels, the pool path is cut off at the top")
+
+        path = "/".join(reversed(path_parts))
+        log.debug2(f"VM '{get_string_or_none(self.get_object_name(vm))}' has resource pool path '{path}'")
+
+        self.add_object_paths_to_cache(vm, {"resource_pool_path": path})
+
+        return path
+
+    def get_vm_folder_path(self, vm):
+        """
+        Return the VM folder path of a VM as "Dept-A/Prod".
+
+        The folder hierarchy is walked up starting at the VM's parent folder until the
+        datacenter's VM folder is reached, which is excluded from the path. A VM placed
+        directly in the datacenter's VM folder therefore gets an empty path.
+
+        Parameters
+        ----------
+        vm: vim.VirtualMachine
+            virtual machine object to get the VM folder path for
+
+        Returns
+        -------
+        str, None: VM folder path if the VM is organized in a folder, otherwise None
+        """
+
+        if not isinstance(self.get_cached_property(vm, "parent"), vim.Folder):
+            return None
+
+        cached_path = self.get_object_path_from_cache(vm, "vm_folder_path")
+        if cached_path is not None:
+            return cached_path
+
+        path_parts = list()
+        folder = self.get_cached_property(vm, "parent")
+
+        # walk up the folder hierarchy, the datacenter's VM folder ends the walk
+        while isinstance(folder, vim.Folder) and len(path_parts) < self.object_path_max_depth:
+
+            # the folder directly below the datacenter is the datacenter's VM folder
+            if isinstance(self.get_cached_property(folder, "parent"), vim.Datacenter):
+                break
+
+            folder_name = get_string_or_none(self.get_object_name(folder))
+            if folder_name is None:
+                break
+
+            path_parts.append(folder_name)
+            folder = self.get_cached_property(folder, "parent")
+
+        if isinstance(folder, vim.Folder) and not isinstance(self.get_cached_property(folder, "parent"),
+                                                             vim.Datacenter):
+            log.warning(f"Folder hierarchy of VM '{get_string_or_none(self.get_object_name(vm))}' is deeper than "
+                        f"{self.object_path_max_depth} levels, the folder path is cut off at the top")
+
+        path = "/".join(reversed(path_parts))
+        log.debug2(f"VM '{get_string_or_none(self.get_object_name(vm))}' has VM folder path '{path}'")
+
+        self.add_object_paths_to_cache(vm, {"vm_folder_path": path})
+
+        return path
+
+    def get_vm_tenant_name(self, vm, vm_name, nb_cluster_object, cluster_full_name):
+        """
+        Resolve the NetBox tenant name for a VM based on the config options.
+
+        The tenant is resolved in this order and the first match wins:
+          1. 'vm_tenant_relation' matched against the VM name
+          2. 'vm_tenant_resource_pool_relation' matched against the resource pool path
+             and then against the plain resource pool name
+          3. 'vm_tenant_folder_relation' matched against the VM folder path and then
+             against the plain folder name
+          4. if 'vm_tenant_inherit_from_cluster' is enabled: the tenant resolved via
+             'cluster_tenant_relation' for this cluster, otherwise the tenant assigned
+             to the NetBox cluster object
+
+        Parameters
+        ----------
+        vm: vim.VirtualMachine
+            virtual machine object to resolve the tenant for
+        vm_name: str
+            name of the virtual machine
+        nb_cluster_object: NBCluster
+            NetBox cluster object this VM belongs to
+        cluster_full_name: str
+            cluster name as "Datacenter-name/Cluster-name"
+
+        Returns
+        -------
+        str, None: tenant name if one was resolved, otherwise None
+        """
+
+        tenant_name = self.get_object_relation(vm_name, "vm_tenant_relation")
+
+        # resolve tenant by resource pool path
+        if tenant_name is None:
+
+            resource_pool_path = self.get_resource_pool_path(vm)
+            if resource_pool_path:
+                tenant_name = self.get_object_relation(resource_pool_path, "vm_tenant_resource_pool_relation")
+
+            if tenant_name is None:
+                resource_pool = self.get_cached_property(vm, "resourcePool")
+                resource_pool_name = get_string_or_none(self.get_object_name(resource_pool))
+                if resource_pool_name is not None:
+                    tenant_name = self.get_object_relation(resource_pool_name,
+                                                           "vm_tenant_resource_pool_relation")
+
+        # resolve tenant by VM folder path
+        if tenant_name is None:
+
+            vm_folder_path = self.get_vm_folder_path(vm)
+            if vm_folder_path:
+                tenant_name = self.get_object_relation(vm_folder_path, "vm_tenant_folder_relation")
+
+            if tenant_name is None:
+                vm_folder_name = get_string_or_none(self.get_object_name(self.get_cached_property(vm, "parent")))
+                if vm_folder_name is not None:
+                    tenant_name = self.get_object_relation(vm_folder_name, "vm_tenant_folder_relation")
+
+        # inherit the tenant from the cluster if desired
+        if tenant_name is None and self.settings.vm_tenant_inherit_from_cluster is True:
+
+            tenant_name = self.get_object_relation(cluster_full_name, "cluster_tenant_relation")
+
+            if tenant_name is None:
+                cluster_tenant = grab(nb_cluster_object, "data.tenant")
+                if isinstance(cluster_tenant, dict):
+                    tenant_name = cluster_tenant.get("name")
+                else:
+                    tenant_name = grab(cluster_tenant, "data.name")
+
+        return tenant_name
+
+    def vm_passes_resource_pool_filter(self, vm):
+        """
+        Check a VM's resource pool against the 'vm_include_by_resource_pool_filter' and
+        'vm_exclude_by_resource_pool_filter' config options.
+
+        Both filters are applied to the resource pool path and to the plain resource pool
+        name of the VM. The VM passes the include filter when either of the two matches
+        it, and is skipped when either of the two matches the exclude filter. An empty
+        pool path is not filtered against, so a VM placed directly in the cluster root
+        pool is judged by its plain pool name only. A VM without a resource pool (a
+        template) passes the filters.
+
+        Parameters
+        ----------
+        vm: vim.VirtualMachine
+            virtual machine object to check
+
+        Returns
+        -------
+        bool: True if the VM passes both filters, otherwise False
+        """
+
+        include_filter = self.settings.vm_include_by_resource_pool_filter
+        exclude_filter = self.settings.vm_exclude_by_resource_pool_filter
+
+        if include_filter is None and exclude_filter is None:
+            return True
+
+        resource_pool_path = self.get_resource_pool_path(vm)
+        resource_pool_name = get_string_or_none(self.get_object_name(self.get_cached_property(vm, "resourcePool")))
+
+        pool_identifiers = [x for x in dict.fromkeys([resource_pool_path, resource_pool_name])
+                            if x not in [None, ""]]
+
+        if len(pool_identifiers) == 0:
+            return True
+
+        # first includes, the path or the plain name has to match
+        if include_filter is not None and \
+                not any(include_filter.match(x) for x in pool_identifiers):
+            log.debug(f"Resource pool '{pool_identifiers[0]}' did not match include filter "
+                      f"'{include_filter.pattern}'. Skipping")
+            return False
+
+        # second excludes, neither may match
+        if exclude_filter is not None:
+            for pool_identifier in pool_identifiers:
+                if exclude_filter.match(pool_identifier):
+                    log.debug(f"Resource pool '{pool_identifier}' matched exclude filter "
+                              f"'{exclude_filter.pattern}'. Skipping")
+                    return False
+
+        return True
 
     def add_datacenter(self, obj):
         """
@@ -1943,29 +2957,6 @@ class VMWareHandler(SourceBase):
             }
 
         self.add_object_to_cache(obj, self.inventory.add_update_object(NBClusterGroup, data=object_data, source=self))
-
-    def object_synced_by_other_source(self, nb_object):
-        """
-        Check if a NetBox object is maintained by a different configured source. During
-        this run that is the source which touched the object, for objects read from NetBox
-        the source tags decide.
-
-        Parameters
-        ----------
-        nb_object: NetBoxObject
-            object to check
-
-        Returns
-        -------
-        bool: True if another configured source synced this object
-        """
-
-        if nb_object.source is not None:
-            return nb_object.source is not self
-
-        other_source_tags = [x.source_tag for x in self.inventory.source_list if x is not self]
-
-        return len(set(nb_object.get_tags()).intersection(other_source_tags)) > 0
 
     def add_cluster(self, obj):
         """
@@ -2028,10 +3019,27 @@ class VMWareHandler(SourceBase):
         if version.parse(self.inventory.netbox_api_version) >= version.parse("4.2.0"):
             # set the scope type and id if they are defined
             if scope_type is not None:
-                data["scope_type"] = scope_type
-                data["scope_id"] = scope_id
-                log.debug(f"Cluster '{full_cluster_name}' (or {name}) has scope type '{scope_type}' "
-                          f"and scope id '{scope_id}'.")
+                # the configured scope id is a NetBox id, the cluster needs the object it points to
+                scope_object = None
+                scope_classes = [NBSite, NBSiteGroup, NBLocation, NBRegion]
+                scope_class = NetBoxMappings().get(scope_type)
+                if scope_class not in scope_classes:
+                    log.error(f"Unsupported scope type '{scope_type}' for cluster '{full_cluster_name}', must be "
+                              f"one of: {', '.join(NetBoxMappings().scopes_object_types(scope_classes))}")
+                elif scope_id is None or not str(scope_id).strip().isdecimal():
+                    log.error(f"Invalid scope id '{scope_id}' for cluster '{full_cluster_name}', "
+                              f"must be the NetBox id of a {scope_class.name}")
+                else:
+                    scope_object = self.inventory.get_by_id(scope_class, nb_id=int(scope_id))
+                    if scope_object is None:
+                        log.error(f"Unable to find {scope_class.name} with id '{scope_id}' in NetBox "
+                                  f"for cluster '{full_cluster_name}'")
+
+                if scope_object is not None:
+                    data["scope_type"] = scope_type
+                    data["scope_id"] = scope_object
+                    log.debug(f"Cluster '{full_cluster_name}' (or {name}) has scope type '{scope_type}' "
+                              f"and scope id '{scope_id}'.")
             elif site_name is not None:
                 # NetBox wants the id of the scoped object, so the site has to be a real
                 # object here. A plain dict is sent as is and rejected with
@@ -2052,7 +3060,7 @@ class VMWareHandler(SourceBase):
             data["tenant"] = {"name": tenant_name}
 
         cluster_tags = self.get_object_relation(full_cluster_name, "cluster_tag_relation")
-        cluster_tags.extend(self.collect_object_tags(obj))
+        cluster_tags.extend(self.collect_object_tags(obj) or list())
         if len(cluster_tags) > 0:
             data["tags"] = cluster_tags
 
@@ -2279,11 +3287,15 @@ class VMWareHandler(SourceBase):
         # Collecting data
         #
 
+        # each read of a property of 'obj' is a round trip to vCenter which returns the whole
+        # property, so 'summary' and 'config' (which is large) are requested only once
+        host_summary = grab(obj, "summary")
+
         # collect all necessary data
-        manufacturer = get_string_or_none(grab(obj, "summary.hardware.vendor"))
-        model = get_string_or_none(grab(obj, "summary.hardware.model"))
-        product_name = get_string_or_none(grab(obj, "summary.config.product.name"))
-        product_version = get_string_or_none(grab(obj, "summary.config.product.version"))
+        manufacturer = get_string_or_none(grab(host_summary, "hardware.vendor"))
+        model = get_string_or_none(grab(host_summary, "hardware.model"))
+        product_name = get_string_or_none(grab(host_summary, "config.product.name"))
+        product_version = get_string_or_none(grab(host_summary, "config.product.version"))
 
         # collect platform
         platform = f"{product_name} {product_version}"
@@ -2298,11 +3310,11 @@ class VMWareHandler(SourceBase):
 
         # get status
         status = "offline"
-        if get_string_or_none(grab(obj, "summary.runtime.connectionState")) == "connected":
+        if get_string_or_none(grab(host_summary, "runtime.connectionState")) == "connected":
             status = "active"
 
         # prepare identifiers to find asset tag and serial number
-        identifiers = grab(obj, "summary.hardware.otherIdentifyingInfo", fallback=list())
+        identifiers = grab(host_summary, "hardware.otherIdentifyingInfo", fallback=list())
         identifier_dict = dict()
         for item in identifiers:
             value = grab(item, "identifierValue", fallback="")
@@ -2335,7 +3347,8 @@ class VMWareHandler(SourceBase):
         host_tags = self.get_object_relation(name, "host_tag_relation")
 
         # get vCenter tags
-        host_tags.extend(self.collect_object_tags(obj))
+        host_vcenter_tags = self.collect_object_tags(obj)
+        host_tags.extend(host_vcenter_tags or list())
 
         # prepare host data model
         host_data = {
@@ -2368,9 +3381,12 @@ class VMWareHandler(SourceBase):
         if len(host_custom_fields) > 0:
             host_data["custom_fields"] = host_custom_fields
 
+        # only the parts of the ~1 MB 'config' of a host which are used are retrieved in bulk
+        host_network = self.get_prefetched_value(obj, "config.network")
+
         # iterate over hosts virtual switches, needed to enrich data on physical interfaces
         self.network_data["vswitch"][name] = dict()
-        for vswitch in grab(obj, "config.network.vswitch", fallback=list()):
+        for vswitch in grab(host_network, "vswitch", fallback=list()):
 
             vswitch_name = unquote(grab(vswitch, "name"))
 
@@ -2388,7 +3404,7 @@ class VMWareHandler(SourceBase):
         # iterate over hosts proxy switches, needed to enrich data on physical interfaces
         # also stores data on proxy switch configured mtu which is used for VM interfaces
         self.network_data["pswitch"][name] = dict()
-        for pswitch in grab(obj, "config.network.proxySwitch", fallback=list()):
+        for pswitch in grab(host_network, "proxySwitch", fallback=list()):
 
             pswitch_uuid = grab(pswitch, "dvsUuid")
             pswitch_name = unquote(grab(pswitch, "dvsName"))
@@ -2406,7 +3422,7 @@ class VMWareHandler(SourceBase):
 
         # iterate over hosts port groups, needed to enrich data on physical interfaces
         self.network_data["host_pgroup"][name] = dict()
-        for pgroup in grab(obj, "config.network.portgroup", fallback=list()):
+        for pgroup in grab(host_network, "portgroup", fallback=list()):
 
             pgroup_name = grab(pgroup, "spec.name")
 
@@ -2438,7 +3454,7 @@ class VMWareHandler(SourceBase):
         except Exception as e:
             log.debug(f"Unable to query network hints (CDP/LLDP) of host '{name}': {e}")
 
-        pnic_list = grab(obj, "config.network.pnic", fallback=list())
+        pnic_list = grab(host_network, "pnic", fallback=list())
         if self.settings.skip_host_nics is True:
             log.debug(f"Skipping physical interfaces of host '{name}' (skip_host_nics)")
             pnic_list = list()
@@ -2585,13 +3601,54 @@ class VMWareHandler(SourceBase):
 
             pnic_data_dict[pnic_name] = pnic_data
 
+        # collect Fibre Channel host bus adapters as interfaces if enabled
+        fc_hba_data_dict = dict()
+        if self.settings.sync_host_fc_adapters is True:
+            # only Fibre Channel adapters are synced, block and PCIe adapters are ignored
+            for hba in self.fc_hba_ports(self.get_prefetched_value(obj, "config.storageDevice.hostBusAdapter",
+                                                                fallback=list()), name):
+
+                hba_device = get_string_or_none(grab(hba, "device"))
+                if hba_device is None:
+                    continue
+
+                # the WWN is what tells the interface apart from a NIC during matching
+                hba_wwn = self.fc_hba_wwn(grab(hba, "portWorldWideName"))
+                if hba_wwn is None:
+                    log.debug(f"FC HBA '{hba_device}' of host '{name}' reports no port WWN. Skipping")
+                    continue
+
+                hba_model = get_string_or_none(grab(hba, "model"))
+                hba_driver = get_string_or_none(grab(hba, "driver"))
+
+                if hba_model is not None and hba_driver is not None:
+                    hba_description = f"{hba_model} ({hba_driver})"
+                elif hba_model is not None:
+                    hba_description = hba_model
+                else:
+                    hba_description = hba_driver
+
+                fc_hba_data = {
+                    "name": unquote(hba_device),
+                    "device": None,     # will be set once we found the correct device
+                    "type": self.fc_hba_interface_type(grab(hba, "speed"), hba_model),
+                    "enabled": get_string_or_none(grab(hba, "status")) == "online",
+                    "mgmt_only": False,
+                    "wwn": hba_wwn
+                }
+
+                if hba_description is not None:
+                    fc_hba_data["description"] = hba_description
+
+                fc_hba_data_dict[hba_device] = fc_hba_data
+
         host_primary_ip4 = None
         host_primary_ip6 = None
 
         # now iterate over all virtual interfaces and collect data
         vnic_data_dict = dict()
         vnic_ips = dict()
-        for vnic in grab(obj, "config.network.vnic", fallback=list()):
+        for vnic in grab(host_network, "vnic", fallback=list()):
 
             vnic_name = grab(vnic, "device")
 
@@ -2708,9 +3765,11 @@ class VMWareHandler(SourceBase):
             if vnic_ips.get(vnic_name) is None:
                 vnic_ips[vnic_name] = list()
 
-            int_v4 = "{}/{}".format(grab(vnic, "spec.ip.ipAddress"), grab(vnic, "spec.ip.subnetMask"))
+            vnic_ipv4 = grab(vnic, "spec.ip.ipAddress")
+            int_v4 = "{}/{}".format(vnic_ipv4, grab(vnic, "spec.ip.subnetMask"))
 
-            if self.settings.permitted_subnets.permitted(int_v4, interface_name=vnic_name) is True:
+            # a vmk without IPv4 (VxRail hosts' vmk0) reports an empty address: nothing to add
+            if vnic_ipv4 and self.settings.permitted_subnets.permitted(int_v4, interface_name=vnic_name) is True:
                 vnic_ips[vnic_name].append(int_v4)
 
                 if vnic_is_primary is True and host_primary_ip4 is None:
@@ -2733,7 +3792,9 @@ class VMWareHandler(SourceBase):
         device_object, interface_objects = \
             self.add_device_vm_to_inventory(NBDevice, object_data=host_data, pnic_data=pnic_data_dict,
                                             vnic_data=vnic_data_dict, nic_ips=vnic_ips,
-                                            p_ipv4=host_primary_ip4, p_ipv6=host_primary_ip6, vmware_object=obj)
+                                            p_ipv4=host_primary_ip4, p_ipv6=host_primary_ip6, vmware_object=obj,
+                                            fc_hba_data=fc_hba_data_dict,
+                                            vcenter_tags_unknown=host_vcenter_tags is None)
 
         # add cables to the switch ports which were reported via CDP/LLDP
         if device_object is not None:
@@ -2741,6 +3802,61 @@ class VMWareHandler(SourceBase):
                 self.add_cable_to_neighbor(interface_objects.get(pnic_name), pnic_neighbor, name, pnic_name)
 
         return
+
+    def get_vm_name_and_description(self, name):
+        """
+        Apply the configured VM name handling to a vCenter VM name and return the
+        resulting NetBox name and an optional description.
+
+        'vm_name_regex' is applied before any other name handling. Its named group
+        'name' becomes the NetBox VM name and an optional named group 'description'
+        sets the VM description. If the regex does not match, or its 'name' group
+        takes no part in the match or matches only whitespace, the name is used
+        unchanged. 'strip_vm_domain_name' runs afterwards.
+
+        Parameters
+        ----------
+        name: str
+            VM name as reported by vCenter
+
+        Returns
+        -------
+        tuple: (name, description)
+        """
+
+        vm_description = None
+
+        # apply vm_name_regex before any other name handling
+        if name is not None and self.settings.vm_name_regex is not None:
+            regex_match = self.settings.vm_name_regex.match(name)
+            if regex_match is None:
+                log.debug2(f"VM name '{name}' does not match vm_name_regex. Using the name unchanged.")
+            else:
+                regex_name = regex_match.group("name")
+                vm_description = regex_match.groupdict().get("description")
+
+                # an optional group takes no part in the match and returns None
+                if regex_name is None or regex_name.strip() == "":
+                    log.warning(f"The 'name' group of vm_name_regex matched nothing in VM name '{name}'. "
+                                f"Using the name unchanged.")
+                else:
+                    name = regex_name
+
+                if vm_description is not None and vm_description.strip() == "":
+                    vm_description = None
+
+                if len(name) > self.vm_name_max_length:
+                    log.warning(f"VM name '{name}' derived by vm_name_regex is longer than "
+                                f"{self.vm_name_max_length} characters and will be cut")
+
+                if vm_description is not None and len(vm_description) > self.vm_description_max_length:
+                    log.warning(f"VM description '{vm_description}' derived by vm_name_regex is longer than "
+                                f"{self.vm_description_max_length} characters and will be cut")
+
+        if name is not None and self.settings.strip_vm_domain_name is True:
+            name = name.split(".")[0]
+
+        return name, vm_description
 
     def add_virtual_machine(self, obj):
         """
@@ -2769,35 +3885,46 @@ class VMWareHandler(SourceBase):
             virtual machine object to parse
         """
 
-        name = get_string_or_none(grab(obj, "name"))
+        reevaluating_this_vm = self.parsing_objects_to_reevaluate is True and obj in self.objects_to_reevaluate
 
-        if name is not None and self.settings.strip_vm_domain_name is True:
-            name = name.split(".")[0]
+        # a VM parsed in the first run over all VMs is skipped in the second one by its UUID. Skip it by
+        # its managed object id before anything is requested from vCenter.
+        vm_object_key = self.get_vmware_object_key(obj)
+        if vm_object_key is not None and vm_object_key in self.processed_vm_object_keys and not reevaluating_this_vm:
+            return
+
+        name = get_string_or_none(self.get_object_name(obj))
+
+        name, vm_description = self.get_vm_name_and_description(name)
+
+        # each read of a property of 'obj' is a round trip to vCenter which returns the whole property,
+        # so 'config' and 'runtime' (and 'guest' further down) are requested only once
+        vm_config = grab(obj, "config")
+        vm_runtime = grab(obj, "runtime")
 
         #
         # Filtering
         #
 
         # get VM UUID
-        vm_uuid = grab(obj, "config.instanceUuid")
+        vm_uuid = grab(vm_config, "instanceUuid")
 
-        if (vm_uuid is None or vm_uuid in self.processed_vm_uuid) and \
-                not (self.parsing_objects_to_reevaluate is True and obj in self.objects_to_reevaluate):
+        if (vm_uuid is None or vm_uuid in self.processed_vm_uuid) and not reevaluating_this_vm:
             return
 
         log.debug(f"Parsing vCenter VM: {name}")
 
         # get VM power state
-        status = "active" if get_string_or_none(grab(obj, "runtime.powerState")) == "poweredOn" else "offline"
+        status = "active" if get_string_or_none(grab(vm_runtime, "powerState")) == "poweredOn" else "offline"
 
         # check if vm is template
-        template = grab(obj, "config.template")
+        template = grab(vm_config, "template")
         if bool(self.settings.skip_vm_templates) is True and template is True:
             log.debug2(f"VM '{name}' is a template. Skipping")
             return
 
         if bool(self.settings.skip_srm_placeholder_vms) is True \
-                and f"{grab(obj, 'config.managedBy.extensionKey')}".startswith("com.vmware.vcDr"):
+                and f"{grab(vm_config, 'managedBy.extensionKey')}".startswith("com.vmware.vcDr"):
             log.debug2(f"VM '{name}' is a SRM placeholder VM. Skipping")
             return
 
@@ -2808,8 +3935,10 @@ class VMWareHandler(SourceBase):
 
         # add to processed VMs
         self.processed_vm_uuid.append(vm_uuid)
+        if vm_object_key is not None:
+            self.processed_vm_object_keys.add(vm_object_key)
 
-        parent_host = self.get_parent_object_by_class(grab(obj, "runtime.host"), vim.HostSystem)
+        parent_host = self.get_parent_object_by_class(grab(vm_runtime, "host"), vim.HostSystem)
         cluster_object = self.get_parent_object_by_class(parent_host, vim.ClusterComputeResource)
 
         # get single host 'cluster' if VM runs on one
@@ -2832,13 +3961,17 @@ class VMWareHandler(SourceBase):
             log.debug(f"Virtual machine '{name}' is not part of a permitted cluster. Skipping")
             return
 
-        parent_name = grab(parent_host, "name")
+        parent_name = self.get_object_name(parent_host)
         cluster_name = grab(nb_cluster_object, "data.name")
-        cluster_full_name = f"{group.name}/{cluster_name}"
+        cluster_full_name = f"{self.get_object_name(group)}/{cluster_name}"
 
         if name in self.processed_vm_names.get(cluster_full_name, list()) and obj not in self.objects_to_reevaluate:
-            log.warning(f"Virtual machine '{name}' for cluster '{cluster_full_name}' already parsed. "
-                        "Make sure to use unique VM names. Skipping")
+            if self.settings.vm_name_regex is not None:
+                log.warning(f"Virtual machine '{name}' for cluster '{cluster_full_name}' already parsed. "
+                            "'vm_name_regex' must leave the VM names unique per cluster. Skipping")
+            else:
+                log.warning(f"Virtual machine '{name}' for cluster '{cluster_full_name}' already parsed. "
+                            "Make sure to use unique VM names. Skipping")
             return
 
         # add vm to processed list
@@ -2851,6 +3984,10 @@ class VMWareHandler(SourceBase):
         if self.passes_filter(name, self.settings.vm_include_filter, self.settings.vm_exclude_filter) is False:
             return
 
+        # filter VMs by resource pool path and resource pool name
+        if self.vm_passes_resource_pool_filter(obj) is False:
+            return
+
         #
         # Collect data
         #
@@ -2860,12 +3997,20 @@ class VMWareHandler(SourceBase):
         if site_name is None:
             site_name = self.get_site_name(NBCluster, cluster_full_name)
 
+        vm_guest = grab(obj, "guest")
+        vm_guest_nics = grab(vm_guest, "net", fallback=list())
+
+        # source_base.add_update_interface() checks the guest tools state for every interface of this VM
+        self.get_run_cache("vm_guest").clear()
+        if vm_object_key is not None:
+            self.get_run_cache("vm_guest")[vm_object_key] = vm_guest
+
         # first check against vm_platform_relation
-        platform = get_string_or_none(grab(obj, "config.guestFullName"))
-        platform = get_string_or_none(grab(obj, "guest.guestFullName", fallback=platform))
+        platform = get_string_or_none(grab(vm_config, "guestFullName"))
+        platform = get_string_or_none(grab(vm_guest, "guestFullName", fallback=platform))
 
         # extract prettyName from extraConfig exposed by guest tools
-        extra_config = {x.key: x.value for x in grab(obj, "config.extraConfig", fallback=[])
+        extra_config = {x.key: x.value for x in grab(vm_config, "extraConfig", fallback=[])
                         if x.key in ["guestOS.detailed.data", "guestInfo.detailed.data"]}
 
         # first try 'guestInfo.detailed.data' and then 'guestOS.detailed.data'
@@ -2898,14 +4043,14 @@ class VMWareHandler(SourceBase):
         if platform is not None:
             platform = self.get_object_relation(platform, "vm_platform_relation", fallback=platform)
 
-        hardware_devices = grab(obj, "config.hardware.device", fallback=list())
+        hardware_devices = grab(vm_config, "hardware.device", fallback=list())
 
         annotation = None
         if self.settings.skip_vm_comments is False:
-            annotation = get_string_or_none(grab(obj, "config.annotation"))
+            annotation = get_string_or_none(grab(vm_config, "annotation"))
 
-        # assign vm_tenant_relation
-        tenant_name = self.get_object_relation(name, "vm_tenant_relation")
+        # resolve tenant for this VM
+        tenant_name = self.get_vm_tenant_name(obj, name, nb_cluster_object, cluster_full_name)
 
         # assign vm_tag_relation
         vm_tags = self.get_object_relation(name, "vm_tag_relation")
@@ -2913,18 +4058,26 @@ class VMWareHandler(SourceBase):
         # get vCenter tags
         vcenter_tags = self.collect_object_tags(obj)
 
+        # without its tags it's unknown if the VM is excluded. Syncing an excluded VM can let it take
+        # over the NetBox object of another VM (a copy with the same MAC addresses)
+        if vcenter_tags is None and len(self.settings.vm_exclude_by_tag_filter or list()) > 0:
+            log.warning(f"Unable to read the vCenter tags of virtual machine '{name}', it can't be checked "
+                        f"against 'vm_exclude_by_tag_filter'. Skipping")
+            self.objects_skipped_with_unknown_tags.append(name)
+            return
+
         # check if VM tag excludes VM from being synced to NetBox
-        vcenter_tag_names = [NetBoxObject.extract_tag_name(t) for t in vcenter_tags]
+        vcenter_tag_names = [NetBoxObject.extract_tag_name(t) for t in vcenter_tags or list()]
         for sync_exclude_tag in self.settings.vm_exclude_by_tag_filter or list():
             if sync_exclude_tag in vcenter_tag_names:
                 log.debug(f"Virtual machine vCenter tag '{sync_exclude_tag}' in matches 'vm_exclude_by_tag_filter'. "
                           f"Skipping")
                 return
 
-        vm_tags.extend(vcenter_tags)
+        vm_tags.extend(vcenter_tags or list())
 
         # vm memory depending on setting
-        vm_memory = grab(obj, "config.hardware.memoryMB", fallback=0)
+        vm_memory = grab(vm_config, "hardware.memoryMB", fallback=0)
 
         if self.settings.vm_disk_and_ram_in_decimal is True:
             vm_memory = int(vm_memory / 1024 * 1000)
@@ -2934,7 +4087,7 @@ class VMWareHandler(SourceBase):
             "cluster": nb_cluster_object,
             "status": status,
             "memory": vm_memory,
-            "vcpus": grab(obj, "config.hardware.numCPU")
+            "vcpus": grab(vm_config, "hardware.numCPU")
         }
 
         # Add adaption for change in NetBox 3.3.0 VM model
@@ -2959,6 +4112,10 @@ class VMWareHandler(SourceBase):
             vm_data["platform"] = {"name": platform}
         if annotation is not None:
             vm_data["comments"] = annotation
+        # NetBox got the VM description field with 3.4.0
+        if vm_description is not None and \
+                version.parse(self.inventory.netbox_api_version) >= version.parse("3.4.0"):
+            vm_data["description"] = vm_description
         if tenant_name is not None:
             vm_data["tenant"] = {"name": tenant_name}
         if len(vm_tags) > 0:
@@ -2975,7 +4132,7 @@ class VMWareHandler(SourceBase):
         vm_default_gateway_ip6 = None
 
         # check vm routing to determine which is the default interface for each IP version
-        for route in grab(obj, "guest.ipStack.0.ipRouteConfig.ipRoute", fallback=list()):
+        for route in grab(vm_guest, "ipStack.0.ipRouteConfig.ipRoute", fallback=list()):
 
             # we found a default route
             if grab(route, "prefixLength") == 0:
@@ -3138,7 +4295,7 @@ class VMWareHandler(SourceBase):
                 int_description = f"{int_description} ({vlan_description})"
 
             # find corresponding guest NIC and get IP addresses and connected status
-            for guest_nic in grab(obj, "guest.net", fallback=list()):
+            for guest_nic in vm_guest_nics:
 
                 # get matching guest NIC
                 if int_mac != normalize_mac_address(grab(guest_nic, "macAddress")):
@@ -3218,8 +4375,10 @@ class VMWareHandler(SourceBase):
             nic_data[int_full_name] = vm_nic_data
 
         # find dummy guest NIC interfaces
-        if self.settings.sync_vm_dummy_interfaces is True:
-            for guest_nic in grab(obj, "guest.net", fallback=list()):
+        dummy_interfaces_filter = self.settings.vm_dummy_interfaces_include_filter
+        if self.settings.sync_vm_dummy_interfaces is True or \
+                (dummy_interfaces_filter is not None and dummy_interfaces_filter.match(name)):
+            for guest_nic in vm_guest_nics:
 
                 # get matching guest NIC MAC
                 guest_nic_mac = normalize_mac_address(grab(guest_nic, "macAddress"))
@@ -3300,7 +4459,8 @@ class VMWareHandler(SourceBase):
         # add VM to inventory
         self.add_device_vm_to_inventory(NBVM, object_data=vm_data, vnic_data=nic_data,
                                         nic_ips=nic_ips, p_ipv4=vm_primary_ip4, p_ipv6=vm_primary_ip6,
-                                        vmware_object=obj, disk_data=disk_data)
+                                        vmware_object=obj, disk_data=disk_data,
+                                        vcenter_tags_unknown=vcenter_tags is None)
 
         return
 

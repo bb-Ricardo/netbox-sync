@@ -31,8 +31,36 @@ class SourceBase:
     init_successful = False
     name = None
 
+    def ip_address_objects_for(self, address: str) -> list:
+        """
+        Return the inventory's IP address objects for an address (without prefix length), in
+        inventory order, from the inventory's address index instead of scanning every IP address
+        per lookup. The index follows every change of an object's address, see the indexes in
+        module/netbox/inventory.py.
+        """
+        return self.inventory.get_index_candidates(NBIPAddress, "address", [address])
+
     def set_source_tag(self):
         self.source_tag = f"Source: {self.name}"
+
+    def can_reassign_stale_ip(self, ip, device_vm_object):
+        return False
+
+    def synced_by_this_source(self, netbox_object):
+        """
+        Whether netbox_object was synced by this source: it carries the synced tag and either
+        this source's tag or no tag of any configured source (an object tagged orphaned has
+        lost its source tag).
+        """
+
+        object_tags = netbox_object.get_tags()
+        if primary_tag_name not in object_tags:
+            return False
+
+        source_tags = [x.source_tag for x in getattr(self.inventory, "source_list", None) or list()]
+        other_source_tags = [x for x in source_tags if x != self.source_tag]
+
+        return not bool(set(object_tags).intersection(other_source_tags))
 
     @classmethod
     def implements(cls, source_type):
@@ -49,6 +77,14 @@ class SourceBase:
     # stub function to implement a finish call for each source
     def finish(self):
         pass
+
+    def object_synced_by_other_source(self, nb_object):
+        """Check the current source or stored tags for ownership by another configured source."""
+        if nb_object.source is not None:
+            return nb_object.source is not self
+
+        other_source_tags = [x.source_tag for x in self.inventory.source_list if x is not self]
+        return len(set(nb_object.get_tags()).intersection(other_source_tags)) > 0
 
     def ip_is_primary_ip_of_object(self, ip_object, device_vm_object) -> bool:
         """
@@ -95,6 +131,20 @@ class SourceBase:
 
         return False
 
+    @staticmethod
+    def is_fc_interface(interface_type, wwn=None, mac_address=None):
+        """
+        Return True if the given interface is a Fibre Channel port.
+
+        A Fibre Channel port is identified by a NetBox FC interface type (all FC types
+        contain 'gfc') or by a world wide name (WWN) without a MAC address. An interface
+        with both a MAC address and a WWN (a converged network adapter port) is an
+        Ethernet interface with a WWN and is matched like any other Ethernet interface.
+        FC ports never take part in the leftover 1:1 name pairing of
+        'map_object_interfaces_to_current_interfaces'.
+        """
+        return "gfc" in str(interface_type or "") or (wwn is not None and mac_address is None)
+
     def map_object_interfaces_to_current_interfaces(self, device_vm_object, interface_data_dict=None,
                                                     append_unmatched_interfaces=False):
         """
@@ -107,6 +157,14 @@ class SourceBase:
                 MAC address of interfaces match exactly, distinguish between physical and virtual interfaces
             by MAC regardless of interface type
                 MAC address of interfaces match exactly, type of interface does not matter
+            by WWN:
+                an interface with a world wide name matches the current interface with the
+                same WWN when no interface of that name exists yet
+
+            Fibre Channel ports (FC interface type, or a WWN without a MAC address) never take
+            part in the leftover 1:1 name pairing below: an unmatched FC HBA is created as a
+            new interface, and an FC current interface is never handed to a discovered
+            Ethernet NIC. Interfaces with a MAC address are matched as before.
 
             If there are interfaces which don't match at all then the unmatched interfaces will be
             matched 1:1. Sort both lists (unmatched current interfaces, unmatched new interfaces)
@@ -161,6 +219,17 @@ class SourceBase:
 
         current_object_interface_names = list()
 
+        # current interfaces indexed by WWN for WWN matching, and the names of the Fibre
+        # Channel ports among them, which never take part in the leftover 1:1 name pairing
+        current_interfaces_by_wwn = dict()
+        current_fc_interface_names = set()
+
+        # netbox-sync cuts names to the data model length when it creates an interface,
+        # compare discovered names the same way
+        interface_class = NBVMInterface if isinstance(device_vm_object, NBVM) else NBInterface
+        max_name_length = interface_class().data_model.get("name")
+        discovered_names_by_cut_name = dict()
+
         return_data = dict()
 
         # grab current data
@@ -172,6 +241,8 @@ class SourceBase:
             else:
                 int_mac = grab(interface, "data.mac_address")
             int_name = grab(interface, "data.name")
+            int_wwn = grab(interface, "data.wwn")
+            int_type_string = grab(interface, "data.type", fallback="virtual")
 
             if interface_exclude_filter is not None and int_name is not None and \
                     interface_exclude_filter.match(int_name):
@@ -179,7 +250,7 @@ class SourceBase:
                            f"Excluding it from all interface matching attempts")
                 continue
             int_type = "virtual"
-            if "virtual" not in str(grab(interface, "data.type", fallback="virtual")):
+            if "virtual" not in str(int_type_string):
                 int_type = "physical"
 
             if int_mac is not None:
@@ -189,6 +260,13 @@ class SourceBase:
             if int_name is not None:
                 current_object_interfaces[int_name] = interface
                 current_object_interface_names.append(int_name)
+
+            if int_wwn is not None:
+                current_interfaces_by_wwn[str(int_wwn).upper()] = interface
+
+            # keep FC ports out of the leftover pairing
+            if self.is_fc_interface(int_type_string, int_wwn, int_mac):
+                current_fc_interface_names.add(int_name)
 
         log.debug2("Found '%d' NICs in NetBox for '%s'" %
                    (len(current_object_interface_names), device_vm_object.get_display_name()))
@@ -200,23 +278,47 @@ class SourceBase:
             return_data[int_name] = None
 
             int_mac = grab(int_data, "mac_address", fallback="XX:XX:YY:YY:ZZ:ZZ")
+            int_wwn = grab(int_data, "wwn")
+            int_type_string = grab(int_data, "type", fallback="virtual")
+            is_fc = self.is_fc_interface(int_type_string, int_wwn, grab(int_data, "mac_address"))
+
             int_type = "virtual"
-            if "virtual" not in str(grab(int_data, "type", fallback="virtual")):
+            if "virtual" not in str(int_type_string):
                 int_type = "physical"
+
+            stored_int_name = int_name
+            if isinstance(max_name_length, int) and isinstance(int_name, str) and len(int_name) > max_name_length:
+                stored_int_name = int_name[0:max_name_length]
+                log.debug(f"Name of interface '{int_name}' exceeds {max_name_length} characters, "
+                          f"comparing it as '{stored_int_name}'")
+
+                colliding_name = discovered_names_by_cut_name.get(stored_int_name)
+                if colliding_name is not None:
+                    log.warning(f"Interfaces '{colliding_name}' and '{int_name}' of "
+                                f"'{device_vm_object.get_display_name()}' share the same first {max_name_length} "
+                                f"characters. Only one of them can exist in NetBox with that name")
+                discovered_names_by_cut_name[stored_int_name] = int_name
 
             # match simply by name
             matching_int = None
-            if int_name in current_object_interface_names:
+            if stored_int_name in current_object_interface_names:
                 log.debug2(f"Found 1:1 name match for NIC '{int_name}'")
-                matching_int = current_object_interfaces.get(int_name)
+                matching_int = current_object_interfaces.get(stored_int_name)
+
+            # match by WWN when no interface of that name exists yet
+            if matching_int is None and int_wwn is not None:
+                wwn_match = current_interfaces_by_wwn.get(str(int_wwn).upper())
+                if wwn_match is not None and wwn_match not in return_data.values():
+                    log.debug2(f"Found 1:1 WWN match for interface '{int_name}'")
+                    matching_int = wwn_match
 
             # match mac by interface type
-            elif grab(current_object_interfaces, f"{int_type}.{int_mac}") is not None:
+            if matching_int is None and grab(current_object_interfaces, f"{int_type}.{int_mac}") is not None:
                 log.debug2(f"Found 1:1 MAC address match for {int_type} NIC '{int_name}'")
                 matching_int = grab(current_object_interfaces, f"{int_type}.{int_mac}")
 
             # match mac regardless of interface type
-            elif current_object_interfaces.get(int_mac) is not None and \
+            if matching_int is None and current_object_interfaces.get(int_mac) is not None and \
                     current_object_interfaces.get(int_mac) not in return_data.values():
                 log.debug2(f"Found 1:1 MAC address match for NIC '{int_name}' (ignoring interface type)")
                 matching_int = current_object_interfaces.get(int_mac)
@@ -227,6 +329,11 @@ class SourceBase:
                 # check why sometimes names are not present anymore and remove fails
                 if grab(matching_int, "data.name") in current_object_interface_names:
                     current_object_interface_names.remove(grab(matching_int, "data.name"))
+
+            # an unmatched FC port is created as a new interface and never takes part in the
+            # leftover 1:1 name pairing
+            elif is_fc:
+                continue
 
             # no match found, we match the leftovers just by #1 -> #1, #2 -> #2, ...
             else:
@@ -240,7 +347,11 @@ class SourceBase:
             for int_name in unmatched_interface_names:
                 return_data[int_name] = None
         else:
-            matching_nics = dict(zip(unmatched_interface_names, current_object_interface_names))
+            # current FC ports are never handed to a discovered Ethernet NIC by the leftover pairing
+            leftover_current_interface_names = [name for name in current_object_interface_names
+                                                if name not in current_fc_interface_names]
+
+            matching_nics = dict(zip(unmatched_interface_names, leftover_current_interface_names))
 
             for new_int, current_int in matching_nics.items():
                 current_int_object = current_object_interfaces.get(current_int)
@@ -248,6 +359,23 @@ class SourceBase:
                 return_data[new_int] = current_int_object
 
         return return_data
+
+    def get_vmware_guest_info(self, vmware_object):
+        """
+        Return the guest info of a VMware VM. Reading it is a round trip to vCenter, sources which already
+        retrieved it can return their copy.
+
+        Parameters
+        ----------
+        vmware_object: vim.VirtualMachine
+            the VM
+
+        Returns
+        -------
+        vim.vm.GuestInfo, None: the guest info
+        """
+
+        return grab(vmware_object, "guest")
 
     def return_longest_matching_prefix_for_ip(self, ip_to_match=None, site_name=None) -> Optional[NBPrefix]:
         """
@@ -284,7 +412,7 @@ class SourceBase:
         current_longest_matching_prefix_length = 0
         current_longest_matching_prefix = None
 
-        for prefix in self.inventory.get_all_items(NBPrefix):
+        for prefix in self.inventory.get_prefix_candidates(ip_to_match):
 
             if not prefix.matches_site(site_object):
                 continue
@@ -327,7 +455,9 @@ class SourceBase:
         vmware_object: vim.HostSystem | vim.VirtualMachine
             object to add to list of objects to reevaluate
         keep_undiscovered_ips: bool
-            if True, keep the existing IPs of an interface the source discovered no IPs for
+            if True the source reported no addresses at all for this interface, so its
+            existing IPs are kept. The caller decides this before filtering its own
+            discovery, because an address it dropped is still one it saw
 
         Returns
         -------
@@ -417,7 +547,8 @@ class SourceBase:
 
             # if a new interface or not matching assigned MAC address, try to find an existing unassigned mac address
             if primary_mac_address_object is None:
-                for mac_address_object in self.inventory.get_all_items(NBMACAddress):
+                for mac_address_object in self.inventory.get_index_candidates(NBMACAddress, "mac_address",
+                                                                              [interface_mac_address]):
                     # an object already assigned to this very interface is the one we want, not a duplicate
                     if (grab(mac_address_object, "data.mac_address") == interface_mac_address and
                             grab(mac_address_object, "data.assigned_object_id") in (None, interface_object)):
@@ -433,9 +564,14 @@ class SourceBase:
 
             interface_object.update(data={"primary_mac_address": primary_mac_address_object}, source=self)
 
+        vmware_guest_info = None
+        if type(device_object) == NBVM:
+            vmware_guest_info = self.get_vmware_guest_info(vmware_object)
+
         # skip handling of IPs for VMs with not installed/running guest tools
         skip_ip_handling = False
-        if type(device_object) == NBVM and grab(vmware_object,'guest.toolsRunningStatus') != "guestToolsRunning":
+        if type(device_object) == NBVM and vmware_object is not None and \
+                grab(vmware_guest_info, 'toolsRunningStatus') != "guestToolsRunning":
             log.debug(f"VM '{device_object.name}' guest tool status is 'NotRunning', skipping IP handling")
             skip_ip_handling = True
 
@@ -513,13 +649,13 @@ class SourceBase:
 
             # If skip_fhrp_group_ips is set and this address is already assigned to an FHRP
             # group in NetBox, leave it on the FHRP group instead of rebinding it to this
-            # interface (issue #445). The whole inventory is scanned for a match on this
-            # address, so the outcome does not depend on inventory order, and only a
+            # interface (issue #445). Every object for this address in the inventory is
+            # checked, so the outcome does not depend on inventory order, and only a
             # candidate in the same VRF counts, so an unrelated FHRP-group IP does not cause
             # this address to be skipped and every regular IP to be unbound (issue #476).
             if self.settings.skip_fhrp_group_ips:
                 skip_fhrp_ip = False
-                for ip in self.inventory.get_all_items(NBIPAddress):
+                for ip in self.ip_address_objects_for(ip_object.ip.compressed):
                     if grab(ip, "data.assigned_object_type", fallback="") != "ipam.fhrpgroup":
                         continue
                     if not grab(ip, "data.address", fallback="").startswith(f"{ip_object.ip.compressed}/"):
@@ -537,11 +673,11 @@ class SourceBase:
             this_ip_object = None
             skip_this_ip = False
             non_unique_ip_role = None
-            for ip in self.inventory.get_all_items(NBIPAddress):
+            for ip in self.ip_address_objects_for(ip_object.ip.compressed):
                 # check if address matches (without prefix length)
                 ip_address_string = grab(ip, "data.address", fallback="")
 
-                # not a matching address
+                # not a matching address (anymore)
                 if not ip_address_string.startswith(f"{ip_object.ip.compressed}/"):
                     continue
 
@@ -571,8 +707,11 @@ class SourceBase:
                                 f"possible VRF '{possible_ip_vrf_str}'")
                     continue
 
-                # IP address is not assigned to any interface
-                if not isinstance(current_ip_nic, (NBInterface, NBVMInterface)):
+                # IP address is not assigned to any interface, or the interface it is assigned to
+                # stopped reporting it in this run and its removal is queued (it moved, e.g. a
+                # failover address): either way it is free to be assigned here
+                if not isinstance(current_ip_nic, (NBInterface, NBVMInterface)) or \
+                        "assigned_object_id" in ip.unset_items:
                     this_ip_object = ip
                     break
 
@@ -598,6 +737,11 @@ class SourceBase:
                 # if device or VM is NOT active, set current nic status to disabled
                 if "active" not in str(grab(current_ip_device, "data.status")):
                     current_nic_enabled = False
+
+                if current_nic_enabled is True and this_nic_enabled is True and \
+                        self.can_reassign_stale_ip(ip, device_object):
+                    this_ip_object = ip
+                    break
 
                 if current_nic_enabled is True and this_nic_enabled is False:
                     log.debug(f"Current interface '{current_ip_nic.get_display_name()}' for IP '{ip_object}'"
@@ -695,22 +839,31 @@ class SourceBase:
 
             ip_address_objects.append(this_ip_object)
 
-        # keyed on what the source reported, not on what survived parsing: an unusable address
-        # is still a statement that the interface was seen
+        # the caller states whether it discovered anything; interface_ips is only its
+        # surviving subset, so it cannot answer that on its own
         skip_ip_removal = keep_undiscovered_ips is True and len(interface_ips or list()) == 0
 
         # guest tools which report as running but hand back no interface at all are broken
         # (seen on old TMOS releases), not a statement that every address is gone. Keep what is
         # in NetBox instead of tearing it off on every run. A real removal still reports the
         # interface, just without an address, so that case is unaffected
-        reported_interfaces = grab(vmware_object, "guest.net")
+        reported_interfaces = grab(vmware_guest_info, "net")
         if type(device_object) == NBVM and isinstance(reported_interfaces, list) and \
                 len(reported_interfaces) == 0:
             log.debug(f"VM '{device_object.name}' guest tools report no network interface at all, "
                       f"keeping the addresses currently assigned in NetBox")
             skip_ip_removal = True
 
+        # with no usable guest data the addresses are only kept, not seen. Unclaimed they are
+        # tagged orphaned and pruned after prune_delay_in_days, so claim the ones this source
+        # synced. An address of another source is left to it, a manual one is not taken over
+        guest_data_unknown = type(device_object) == NBVM and vmware_object is not None and \
+            (skip_ip_handling is True or skip_ip_removal is True)
+
         for current_ip in interface_object.get_ip_addresses():
+
+            if guest_data_unknown is True and self.synced_by_this_source(current_ip) is True:
+                current_ip.set_source(self)
 
             if skip_ip_handling is True or skip_ip_removal is True:
                 continue
@@ -950,7 +1103,9 @@ class SourceBase:
         This function will try to find a matching VLAN object based on 'vlan_data'
         Will return matching objects in following order:
             * exact match: VLAN ID and site or VLAN Group which matches site or cluster
-            * global match: VLAN ID matches but the VLAN has no site assigned
+            * global group match: VLAN ID matches and the VLAN is in a VLAN group without a scope
+              which 'vlan_global_groups' names, the group listed first wins
+            * global match: VLAN ID matches but the VLAN has neither site nor group assigned
         If nothing matches the input data from 'vlan_data' will be returned
 
         Parameters
@@ -995,7 +1150,16 @@ class SourceBase:
         return_data = vlan_data
         vlan_object_by_site = None
         vlan_object_by_group = None
+        vlan_object_global_group = None
+        vlan_object_global_group_rank = None
         vlan_object_global = None
+
+        # VLAN groups without a scope that the settings name as global (vlan_global_groups): their
+        # VLANs are matched like VLANs with neither site nor group, and before those. The position
+        # in the list ranks the groups, so for a VLAN ID in several of them the first one wins
+        global_groups = dict()
+        for rank, name in enumerate(getattr(self.settings, "vlan_global_groups", None) or []):
+            global_groups.setdefault(str(name).lower(), rank)
 
         for vlan in self.inventory.get_all_items(NBVLAN):
 
@@ -1014,6 +1178,14 @@ class SourceBase:
                         vlan_group.matches_site_cluster(vlan_site, vlan_cluster):
                     vlan_object_by_group = vlan
                     break
+                # a scope whose object is not in the inventory resolves to None as well
+                if isinstance(vlan_group, NetBoxObject) and grab(vlan, "data.site") is None and \
+                        not grab(vlan_group, "data.scope_type") and grab(vlan_group, "data.scope_id") is None:
+                    rank = global_groups.get(str(grab(vlan_group, "data.name")).lower())
+                    if rank is not None and \
+                            (vlan_object_global_group_rank is None or rank < vlan_object_global_group_rank):
+                        vlan_object_global_group = vlan
+                        vlan_object_global_group_rank = rank
 
             if grab(vlan, "data.site") is None and grab(vlan, "data.group") is None:
                 vlan_object_global = vlan
@@ -1034,6 +1206,11 @@ class SourceBase:
             log.debug2(f"Found a {return_data.name} object which matches the {vlan_group_object.name} "
                        f"'{vlan_group_object.get_display_name()}'{scope_details}: %s" %
                        vlan_object_by_group.get_display_name(including_second_key=True))
+
+        elif isinstance(vlan_object_global_group, NetBoxObject):
+            return_data = vlan_object_global_group
+            log.debug2(f"Found a matching {return_data.name} object in a global VLAN group: %s" %
+                       vlan_object_global_group.get_display_name(including_second_key=True))
 
         elif isinstance(vlan_object_global, NetBoxObject):
             return_data = vlan_object_global

@@ -57,7 +57,15 @@ class NetBoxInterfaceType:
         "200gbase-x-qsfp56": 200_000,
         "200gbase-x-cfp2":   200_000,
         "400gbase-x-qsfpdd": 400_000,
-        "400gbase-x-osfp":   400_000
+        "400gbase-x-osfp":   400_000,
+        "1gfc-sfp":          1,
+        "2gfc-sfp":          2,
+        "4gfc-sfp":          4,
+        "8gfc-sfpp":         8,
+        "16gfc-sfpp":        16,
+        "32gfc-sfp28":       32,
+        "64gfc-qsfpp":       64,
+        "128gfc-qsfp28":     128
     }
 
     # assign common types for an interface speed value
@@ -253,6 +261,62 @@ class NetBoxMappings:
         return result
 
 
+class NBDataDict(dict):
+    """
+    The data dict of a NetBoxObject. Behaves like a plain dict but reports every change to its owner,
+    which keeps the indexes of the inventory up to date (see module/netbox/inventory.py).
+    """
+
+    __slots__ = ("_owner",)
+
+    def __init__(self, owner, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._owner = owner
+
+    def _changed(self, key=None):
+        owner = getattr(self, "_owner", None)
+        if owner is not None:
+            owner.data_changed(key)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        self._changed(key)
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        self._changed(key)
+
+    def __ior__(self, other):
+        result = super().__ior__(other)
+        self._changed()
+        return result
+
+    def clear(self):
+        super().clear()
+        self._changed()
+
+    def pop(self, key, *args):
+        result = super().pop(key, *args)
+        self._changed(key)
+        return result
+
+    def popitem(self):
+        result = super().popitem()
+        self._changed(result[0])
+        return result
+
+    def setdefault(self, key, default=None):
+        if key in self:
+            return self[key]
+        result = super().setdefault(key, default)
+        self._changed(key)
+        return result
+
+    def update(self, *args, **kwargs):
+        super().update(*args, **kwargs)
+        self._changed()
+
+
 class NetBoxObject:
     """
     Base class for all NetBox object types. Implements all methods used on a NetBox object.
@@ -333,6 +397,8 @@ class NetBoxObject:
         self.nb_id = 0
         self.updated_items = list()
         self.unset_items = list()
+        # updated items which are only sent to NetBox in the last update run
+        self.deferred_items = list()
         self.source = source
         self.deleted = False
         self._original_data = dict()
@@ -344,6 +410,34 @@ class NetBoxObject:
 
         # add data to this object
         self.update(data=data, read_from_netbox=read_from_netbox, source=source)
+
+    def __setattr__(self, key, value):
+
+        # every change to data or the NetBox ID needs to be reported to the inventory indexes
+        if key == "data" and isinstance(value, dict) and \
+                not (isinstance(value, NBDataDict) and getattr(value, "_owner", None) is self):
+            value = NBDataDict(self, value)
+
+        super().__setattr__(key, value)
+
+        if key in ("data", "nb_id"):
+            self.data_changed(None if key == "data" else "__nb_id__")
+
+    def data_changed(self, key=None):
+        """
+        reports a change of the data (key) or the NetBox ID ("__nb_id__") of this object to the inventory
+
+        Parameters
+        ----------
+        key: str
+            name of the changed data key, None if the whole data set changed
+        """
+
+        inventory = self.inventory
+        if inventory is not None:
+            object_data_changed = getattr(inventory, "object_data_changed", None)
+            if object_data_changed is not None:
+                object_data_changed(self, key)
 
     def __repr__(self):
         return "<%s instance '%s' at %s>" % (self.__class__.__name__, self.get_display_name(), id(self))
@@ -690,21 +784,21 @@ class NetBoxObject:
                 # object custom fields which get merged into the update from the current
                 # data, and comparing reduced to unreduced values would report a change
                 # on every run.
-                def reduce_object_custom_fields_to_ids(custom_field_data: dict) -> dict:
+                def reduce_custom_fields_for_write(custom_field_data: dict) -> dict:
 
                     reduced_data = dict(custom_field_data)
                     for f_name, f_value in custom_field_data.items():
                         # Check for custom field type
                         custom_field = self.inventory.get_by_data(NBCustomField, data={"name": f_name})
                         if custom_field is None:
-                            continue
+                            field_type = None
+                        else:
+                            field_type = grab(custom_field, "data.type")
 
-                        field_type = grab(custom_field, "data.type")
-
-                        # custom fields read from the NetBox API report the type as
-                        # a dict like {"value": "multiobject", "label": "Multiple objects"}
-                        if isinstance(field_type, dict):
-                            field_type = field_type.get("value")
+                            # custom fields read from the NetBox API report the type as
+                            # a dict like {"value": "multiobject", "label": "Multiple objects"}
+                            if isinstance(field_type, dict):
+                                field_type = field_type.get("value")
 
                         # Handle object type custom fields - need only ID
                         if field_type == "object" and isinstance(f_value, dict) and \
@@ -721,11 +815,41 @@ class NetBoxObject:
                             if ids:
                                 reduced_data[f_name] = ids
 
+                        # Handle selection custom fields - need only the raw choice value.
+                        # The NetBox API returns a selection on read as
+                        # {"value": "business-hours", "label": "Business Hours"} but on
+                        # write (POST/PATCH) it expects the bare value; sending the dict
+                        # back is rejected as an invalid choice (issue #598). Reducing it
+                        # here also keeps change detection stable, so an unmanaged selection
+                        # field that is merged in from the current NetBox data is not
+                        # reported as changed on every run.
+                        elif field_type == "select" and isinstance(f_value, dict) and \
+                                "value" in f_value:
+                            reduced_data[f_name] = f_value.get("value")
+
+                        # Handle multi-selection custom fields - need a list of raw values.
+                        # On read NetBox returns a list of {"value", "label"} dicts.
+                        elif field_type in ("multiselect", "multi-select") and isinstance(f_value, list):
+                            values = [item.get("value") if isinstance(item, dict) and "value" in item else item
+                                      for item in f_value]
+                            reduced_data[f_name] = values
+
+                        # Fallback for a custom field that is not in the inventory, so
+                        # its type is unknown: a dict consisting of exactly the "value"
+                        # and "label" keys is how NetBox represents a selection choice on
+                        # read, so reduce it to its bare value too. The reporter of #598
+                        # noted the offending field was one netbox-sync does not manage;
+                        # object custom fields read as {"id","url","display",...} have
+                        # more keys and are left untouched by this exact-key check.
+                        elif field_type is None and isinstance(f_value, dict) and \
+                                set(f_value.keys()) == {"value", "label"}:
+                            reduced_data[f_name] = f_value.get("value")
+
                     return reduced_data
 
-                current_value = reduce_object_custom_fields_to_ids(current_value)
+                current_value = reduce_custom_fields_for_write(current_value)
                 current_value_str = str(current_value)
-                new_value = {**current_value, **reduce_object_custom_fields_to_ids(new_value)}
+                new_value = {**current_value, **reduce_custom_fields_for_write(new_value)}
                 new_value_str = str(new_value)
             elif isinstance(new_value, (NetBoxObject, NBObjectList)):
                 new_value_str = str(new_value.get_display_name())
@@ -824,7 +948,8 @@ class NetBoxObject:
                 [enforce_secondary_key, including_second_key, include_secondary_key_if_present]:
 
             secondary_key_value = this_data_set.get(secondary_key)
-            org_secondary_key_value = str(secondary_key_value)
+            # only for the warning below, str() of an object would dump all of its data to JSON
+            org_secondary_key_value = secondary_key_value
             read_from_netbox = False
 
             if isinstance(secondary_key_value, NetBoxObject):
@@ -835,9 +960,11 @@ class NetBoxObject:
                 read_from_netbox = True if secondary_key_value.get("id", 0) != 0 else False
                 secondary_key_value = self.get_display_name(data=secondary_key_value)
 
-            if secondary_key_value is None and read_from_netbox is False and include_secondary_key_if_present is False:
+            if secondary_key_value is None and read_from_netbox is False and \
+                    include_secondary_key_if_present is False and \
+                    getattr(self, "warn_on_missing_secondary_key", True):
                 log.warning(f"Unable to determine second key '{secondary_key}' for {self.name} '{my_name}', "
-                            f"got: {org_secondary_key_value}")
+                            f"got: {org_secondary_key_value!r}")
                 log.warning("This could cause serious errors and lead to wrongly assigned object relations!!!")
 
             my_name = f"{my_name} ({secondary_key_value})"
@@ -1323,6 +1450,8 @@ class NBCustomField(NetBoxObject):
             NBInventoryItem.object_type,
             NBPowerPort.object_type,
             NBClusterGroup.object_type,
+            NBCluster.object_type,
+            NBVirtualDisk.object_type,
             NBVMInterface.object_type,
             NBVM.object_type,
             NBModule.object_type
@@ -1470,7 +1599,6 @@ class NBRegion(NetBoxObject):
     object_type = "dcim.region"
     primary_key = "name"
     prune = False
-    read_only = True
 
     def __init__(self, *args, **kwargs):
         self.data_model = {
@@ -1522,7 +1650,6 @@ class NBVRF(NetBoxObject):
     object_type = "ipam.vrf"
     primary_key = "name"
     prune = False
-    read_only = True
 
     def __init__(self, *args, **kwargs):
         self.data_model = {
@@ -1896,6 +2023,7 @@ class NBCluster(NetBoxObject):
     object_type = "virtualization.cluster"
     primary_key = "name"
     secondary_key = "scope_id"
+    warn_on_missing_secondary_key = False
     prune = False
 
     def __init__(self, *args, **kwargs):
@@ -1915,13 +2043,118 @@ class NBCluster(NetBoxObject):
             "scope_id": self.scopes,
             # supports pre4.2.0 clusters with site
             "site": NBSite,
-            "tags": NBTagList
+            "tags": NBTagList,
+            "custom_fields": NBCustomField
         }
+        # the scope this cluster has in NetBox, it tells a move apart from a first scope
+        self.netbox_scope = dict()
         super().__init__(*args, **kwargs)
 
     def update(self, data=None, read_from_netbox=False, source=None):
 
+        scope_before = self.get_scope()
+
         super().update(data=data, read_from_netbox=read_from_netbox, source=source)
+
+        if read_from_netbox is True:
+            self.netbox_scope = dict(zip(self.scope_attributes, self.get_scope()))
+            return
+
+        if self.is_new is True or self.get_scope() == scope_before:
+            return
+
+        # NetBox < 4.2 keeps the site of a cluster in "site"
+        scope_keys = ["site"] if "site" in self.updated_items else ["scope_type", "scope_id"]
+        if not any(key in self.updated_items for key in scope_keys):
+            return
+
+        # NetBox rejects a new site of a cluster while its hosts are in another site, and it rejects
+        # a new site of the hosts and VMs while their cluster is in another site. So the old scope is
+        # cleared in the first update run, the hosts and VMs follow in the regular run and the new
+        # scope is set in the last run. A cluster which gets its first scope only waits for the last run.
+        for key in scope_keys:
+            if key not in self.updated_items:
+                self.updated_items.append(key)
+            if key not in self.deferred_items:
+                self.deferred_items.append(key)
+
+        # a cluster without a scope in NetBox gets its first one, there is nothing to clear
+        netbox_scope_name = self.get_scope_name(self.netbox_scope)
+        if netbox_scope_name is None or all(key in self.unset_items for key in scope_keys):
+            return
+
+        log.info(f"{self.name.capitalize()} '{self.get_display_name()}' moves from '{netbox_scope_name}' to "
+                 f"'{self.get_scope_name()}'. Clearing its scope first, so its hosts and VMs can follow.")
+        for key in scope_keys:
+            if key not in self.unset_items:
+                self.unset_items.append(key)
+
+    def keep_scope_if_hosts_stay(self):
+        """
+        Don't clear the scope of a moving cluster if one of its hosts stays in another site.
+        NetBox would reject the new scope and the cluster would be left without one.
+        """
+
+        scope_keys = [key for key in ["scope_type", "scope_id", "site"]
+                      if key in self.unset_items and key in self.deferred_items]
+        if len(scope_keys) == 0:
+            return
+
+        site = self.data.get("site")
+        if site is None and self.data.get("scope_type") in ["dcim.site", "dcim.location"]:
+            site = self.data.get("scope_id")
+        if isinstance(site, NBLocation):
+            site = site.data.get("site")
+        if not isinstance(site, NBSite):
+            return
+
+        site_name = site.get_display_name()
+        hosts = [host.get_display_name() for host in self.inventory.get_all_items(NBDevice)
+                 if host.data.get("cluster") is self and host.get_site_name() != site_name]
+        if len(hosts) == 0:
+            return
+
+        for key in scope_keys:
+            self.unset_items.remove(key)
+        log.warning(f"{self.name.capitalize()} '{self.get_display_name()}' can't move to '{site_name}' while "
+                    f"its hosts {', '.join(sorted(hosts))} stay in another site. Keeping its current scope.")
+
+    scope_attributes = ["site", "scope_type", "scope_id"]
+
+    def get_scope(self):
+        """
+        Returns the values of the scope attributes of this cluster as a tuple
+        """
+
+        return tuple(self.data.get(key) for key in self.scope_attributes)
+
+    def get_scope_name(self, data=None):
+        """
+        Returns the name of the site, or the scope on NetBox >= 4.2, of this cluster, or None
+        """
+
+        if data is None:
+            data = self.data
+
+        scope = data.get("site")
+        scope_class = NBSite
+        if scope is None and data.get("scope_type"):
+            scope = data.get("scope_id")
+            scope_class = self.mapping.get(data.get("scope_type"))
+
+        if isinstance(scope, dict):
+            if scope.get("name") is not None:
+                return scope.get("name")
+            scope = scope.get("id")
+        if isinstance(scope, int) and scope_class is not None:
+            scope = self.inventory.get_by_id(scope_class, nb_id=scope) or scope
+
+        if isinstance(scope, NetBoxObject):
+            return scope.get_display_name()
+        if scope is not None:
+            return str(scope)
+
+        return None
 
     def resolve_relations(self):
         log.debug2(f"Resolving relations for {self.name} '{self.get_display_name()}'")
@@ -1992,6 +2225,7 @@ class NBVM(NetBoxObject):
             "memory": int,
             "disk": int,
             "comments": str,
+            "description": 200,
             "primary_ip4": NBIPAddress,
             "primary_ip6": NBIPAddress,
             "site": NBSite,
@@ -2004,7 +2238,7 @@ class NBVM(NetBoxObject):
 
     def get_virtual_disks(self):
         result_list = list()
-        for ip_object in self.inventory.get_all_items(NBVirtualDisk):
+        for ip_object in self.inventory.get_index_candidates(NBVirtualDisk, "virtual_machine", [self]):
             if grab(ip_object, "data.virtual_machine") == self:
                 result_list.append(ip_object)
 
@@ -2032,6 +2266,7 @@ class NBVMInterface(NetBoxObject):
             "untagged_vlan": NBVLAN,
             "tagged_vlans": NBVLANList,
             "description": 200,
+            "custom_fields": NBCustomField,
             "tags": NBTagList
         }
         super().__init__(*args, **kwargs)
@@ -2039,7 +2274,7 @@ class NBVMInterface(NetBoxObject):
     def get_ip_addresses(self):
 
         result_list = list()
-        for ip_object in self.inventory.get_all_items(NBIPAddress):
+        for ip_object in self.inventory.get_index_candidates(NBIPAddress, "assigned_object_id", [self]):
             if ip_object.data.get("assigned_object_id") == self:
                 result_list.append(ip_object)
 
@@ -2048,7 +2283,7 @@ class NBVMInterface(NetBoxObject):
     def get_mac_addresses(self):
 
         result_list = list()
-        for mac_object in self.inventory.get_all_items(NBMACAddress):
+        for mac_object in self.inventory.get_index_candidates(NBMACAddress, "assigned_object_id", [self]):
             if mac_object.data.get("assigned_object_id") == self:
                 result_list.append(mac_object)
 
@@ -2093,7 +2328,7 @@ class NBInterface(NetBoxObject):
     def get_ip_addresses(self):
 
         result_list = list()
-        for ip_object in self.inventory.get_all_items(NBIPAddress):
+        for ip_object in self.inventory.get_index_candidates(NBIPAddress, "assigned_object_id", [self]):
             if ip_object.data.get("assigned_object_id") == self:
                 result_list.append(ip_object)
 
@@ -2102,7 +2337,7 @@ class NBInterface(NetBoxObject):
     def get_mac_addresses(self):
 
         result_list = list()
-        for mac_object in self.inventory.get_all_items(NBMACAddress):
+        for mac_object in self.inventory.get_index_candidates(NBMACAddress, "assigned_object_id", [self]):
             if mac_object.data.get("assigned_object_id") == self:
                 result_list.append(mac_object)
 
@@ -2134,7 +2369,8 @@ class NBVirtualDisk(NetBoxObject):
             "virtual_machine": NBVM,
             "description": 200,
             "size": int,  # in MB
-            "tags": NBTagList
+            "tags": NBTagList,
+            "custom_fields": NBCustomField
         }
         super().__init__(*args, **kwargs)
 
@@ -2189,6 +2425,12 @@ class NBIPAddress(NetBoxObject):
                 is_primary_ipv4_of_previous_device = True
             if grab(previous_ip_device_vm, "data.primary_ip6") is self:
                 is_primary_ipv6_of_previous_device = True
+
+            # a new assignment replaces a removal queued earlier in this run (the IP moved to
+            # another interface); otherwise the IP would be unassigned first and reassigned after
+            for attribute_name in ["assigned_object_id", "assigned_object_type"]:
+                if attribute_name in self.unset_items:
+                    self.unset_items.remove(attribute_name)
 
             if not isinstance(assigned_object, NetBoxObject):
 
@@ -2369,10 +2611,11 @@ class NBMACAddress(NetBoxObject):
     def remove_interface_association(self):
         o_id = self.data.get("assigned_object_id")
         o_type = self.data.get("assigned_object_type")
-        o_device = self.get_device_vm()
+        o_interface = self.get_interface()
 
-        if grab(o_device, "data.primary_mac_address") is self:
-            o_device.unset_attribute("primary_mac_address")
+        # NetBox refuses to unassign a MAC address which is still the primary MAC of its interface
+        if grab(o_interface, "data.primary_mac_address") is self:
+            o_interface.unset_attribute("primary_mac_address")
 
         if o_id is not None:
             self.unset_attribute("assigned_object_id")
@@ -2380,6 +2623,22 @@ class NBMACAddress(NetBoxObject):
             self.unset_attribute("assigned_object_type")
 
 
+class NBIPAddressList(NBObjectList):
+    member_type = NBIPAddress
+
+    def get_nb_reference(self):
+        """
+            return None if one IP address is unresolvable
+        """
+        return_list = list()
+        for ip_address in self:
+            if ip_address.nb_id == 0:
+                return None
+
+            return_list.append(ip_address.nb_id)
+
+        return return_list
+        
 class NBFHRPGroupItem(NetBoxObject):
     name = "FHRP group"
     api_path = "ipam/fhrp-groups"
@@ -2391,7 +2650,7 @@ class NBFHRPGroupItem(NetBoxObject):
     def __init__(self, *args, **kwargs):
         self.data_model = {
             "group_id": int,
-            "ip_addresses": NBIPAddress,
+            "ip_addresses": NBIPAddressList,
             "description": 200,
             "tags": NBTagList,
             "custom_fields": NBCustomField

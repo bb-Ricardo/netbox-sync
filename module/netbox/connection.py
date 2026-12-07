@@ -85,6 +85,7 @@ class NetBoxHandler:
         self.url = f"{proto}://{self.settings.host_fqdn}{port}/api/"
 
         self.session = self.create_session()
+        self.setup_branch_header()
 
         # check for minimum version
         api_version = self.get_api_version()
@@ -184,6 +185,186 @@ class NetBoxHandler:
         log.debug("Created new requests Session for NetBox.")
 
         return session
+
+    def setup_branch_header(self):
+        """
+        NetBox Branching support: validate the configured branch and send its schema ID
+        as 'X-NetBox-Branch' header with every NetBox API request. Branch selection is
+        stateless, hence the header is required on every single request.
+
+        The branch can be selected by schema ID, branch name or branch ID. Every selector
+        is looked up via the branching plugin API on the main schema before the header is
+        set: the branch must exist and its status must be 'ready', otherwise the program
+        exits with an error. The schema ID is validated as well, because without the
+        plugin NetBox silently ignores the header (writes would target the main schema)
+        and an unknown or not ready branch would otherwise only fail on the first request.
+        """
+
+        branch_schema_id = self.settings.branch_schema_id
+        branch_name = self.settings.branch_name
+        branch_id = self.settings.branch_id
+
+        # env variables are not stripped by the config parser, ini values are
+        if branch_schema_id is not None:
+            branch_schema_id = branch_schema_id.strip()
+        if branch_name is not None:
+            branch_name = branch_name.strip()
+
+        if branch_schema_id is None and branch_name is None and branch_id is None:
+            return
+
+        branch_data = self.resolve_branch(branch_schema_id, branch_name, branch_id)
+        schema_id = grab(branch_data, "schema_id")
+
+        self.session.headers.update({"X-NetBox-Branch": schema_id})
+
+        log.info(f"NetBox Branching enabled: sending header 'X-NetBox-Branch' "
+                 f"with branch schema ID '{schema_id}' on every request")
+
+        # cached data of the main schema must not be mixed with branch data
+        if self.settings.use_caching is True:
+            log.warning("NetBox caching is disabled because a NetBox Branching branch is used. "
+                        "Cached data of the main schema must not be mixed with branch data.")
+            self.settings.use_caching = False
+
+    def resolve_branch(self, branch_schema_id, branch_name, branch_id):
+        """
+        Look up the configured branch via the NetBox Branching plugin API and verify
+        that it exists and is ready to be used.
+
+        The lookup happens on the main schema, i.e. before any branch header is set.
+        The branches list endpoint ignores a '?schema_id=' filter, so a configured
+        schema ID is matched client side against the full (paginated) branch list.
+
+        Parameters
+        ----------
+        branch_schema_id: str, None
+            schema ID of the branch to use
+        branch_name: str, None
+            name of the branch to use
+        branch_id: int, None
+            NetBox ID of the branch to use
+
+        Returns
+        -------
+        dict: branch data as returned by the plugin API (contains at least
+              'name', 'schema_id' and 'status')
+        """
+
+        branches_url = f"{self.url}plugins/branching/branches/"
+
+        if branch_name is not None:
+            selector = f"branch_name '{branch_name}'"
+            result = self._get_branching_api(branches_url, params={"name": branch_name})
+            branches = grab(result, "results", fallback=[]) or []
+            if len(branches) == 0:
+                do_error_exit(f"No NetBox branch found for {selector}.")
+            if len(branches) > 1:
+                log.warning(f"Multiple NetBox branches with name '{branch_name}' exist. Using the first one.")
+            branch_data = branches[0]
+        elif branch_id is not None:
+            selector = f"branch_id '{branch_id}'"
+            branch_data = self._get_branching_api(f"{branches_url}{branch_id}/")
+        else:
+            selector = f"branch_schema_id '{branch_schema_id}'"
+            result = self._get_branching_api(branches_url)
+            branches = grab(result, "results", fallback=[]) or []
+            branch_data = None
+            for branch in branches:
+                if grab(branch, "schema_id") == branch_schema_id:
+                    branch_data = branch
+                    break
+            if branch_data is None:
+                do_error_exit(f"No NetBox branch found for {selector}.")
+
+        schema_id = grab(branch_data, "schema_id")
+        if schema_id is None:
+            do_error_exit(f"Branch data for {selector} contains no 'schema_id': {branch_data}")
+
+        # the plugin returns status as choice object ({"value": "ready", ...})
+        status = grab(branch_data, "status.value", fallback=grab(branch_data, "status"))
+        if status != "ready":
+            do_error_exit(f"NetBox branch for {selector} is not ready (status: '{status}'). "
+                          f"Only branches with status 'ready' can be used for syncing.")
+
+        log.info(f"Resolved NetBox branch '{grab(branch_data, 'name', fallback=selector)}' "
+                 f"with status '{status}' to schema ID '{schema_id}'")
+
+        return branch_data
+
+    def _get_branching_api(self, request_url, params=None):
+        """
+        Query the NetBox Branching plugin API (without any branch header set, i.e. on
+        the main schema) and return the parsed JSON response. Paginated list responses
+        are followed completely.
+
+        Parameters
+        ----------
+        request_url: str
+            URL of the plugin API endpoint
+        params: dict, None
+            URL parameters for the request
+
+        Returns
+        -------
+        dict: parsed JSON response
+        """
+
+        if params is None:
+            params = dict()
+        if self.settings.default_netbox_result_limit is not None:
+            params.setdefault("limit", self.settings.default_netbox_result_limit)
+
+        try:
+            response = self.session.get(request_url,
+                                        params=params,
+                                        timeout=self.settings.timeout,
+                                        verify=self.settings.validate_tls_certs)
+        except Exception as e:
+            do_error_exit(f"NetBox connection while querying the branching plugin via '{request_url}': {e}")
+
+        if response.status_code == 404:
+            do_error_exit(f"Unable to query the NetBox branching plugin: '{request_url}' returned 404. "
+                          f"Is the netbox-branching plugin installed and enabled in NetBox?")
+
+        if response.status_code == 403:
+            do_error_exit(f"Unable to query the NetBox branching plugin: '{request_url}' returned 403. "
+                          f"The API token needs permission to read branching branches.")
+
+        if response.status_code != 200:
+            do_error_exit(f"Querying the NetBox branching plugin via '{request_url}' failed: "
+                          f"HTTP {response.status_code} {response.reason}: {response.text}")
+
+        # noinspection PyBroadException
+        try:
+            result = response.json()
+        except Exception as e:
+            do_error_exit(f"Unable to parse branching plugin data returned by '{request_url}': {e}")
+
+        # list endpoints are paginated, follow all 'next' links
+        while isinstance(result, dict) and grab(result, "next") is not None:
+            next_url = grab(result, "next")
+            try:
+                response = self.session.get(next_url,
+                                            timeout=self.settings.timeout,
+                                            verify=self.settings.validate_tls_certs)
+            except Exception as e:
+                do_error_exit(f"NetBox connection while getting branch list page '{next_url}': {e}")
+            if response.status_code != 200:
+                do_error_exit(f"Getting branch list page '{next_url}' failed: "
+                              f"HTTP {response.status_code} {response.reason}: {response.text}")
+            # noinspection PyBroadException
+            try:
+                page = response.json()
+            except Exception as e:
+                do_error_exit(f"Unable to parse branching plugin data returned by '{next_url}': {e}")
+            results = grab(result, "results")
+            if isinstance(results, list):
+                results.extend(grab(page, "results", fallback=[]) or [])
+            # continue with the 'next' link of the page just fetched
+            result["next"] = grab(page, "next")
+
+        return result
 
     def finish(self):
 
@@ -517,7 +698,7 @@ class NetBoxHandler:
                 log.debug(f"Requesting a brief list of {nb_object_class.name}s from NetBox")
                 brief_params = {"brief": 1, "limit": 500}
                 if version.parse(self.inventory.netbox_api_version) >= version.parse("4.0"):
-                    brief_params["fields"] = "id"
+                    brief_params["fields"] = "id,last_updated"
                 brief_nb_data = self.request(nb_object_class, params=brief_params)
                 log.debug("NetBox returned %d results." % len(brief_nb_data.get("results", list())))
 
@@ -528,6 +709,25 @@ class NetBoxHandler:
                 if brief_nb_data.get("results") is None or updated_nb_data.get("results") is None:
                     log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
                     do_error_exit("Reading data from NetBox failed.")
+
+                # An object which didn't change since the cache was written is in the cache with the same
+                # last_updated. If it isn't, the database is not the one the cache was built from (restored
+                # from an older backup, or another NetBox) and no cached object can be trusted.
+                cached_last_updated = {x.get("id"): x.get("last_updated") for x in cached_nb_data}
+                changed_ids = {x.get("id") for x in updated_nb_data.get("results")}
+                for brief_object in brief_nb_data.get("results"):
+                    object_id = brief_object.get("id")
+                    if object_id in changed_ids:
+                        continue
+                    if object_id not in cached_last_updated or brief_object.get("last_updated") not in \
+                            [None, cached_last_updated.get(object_id)]:
+                        log.info(f"Cached '{nb_object_class.name}' objects don't match NetBox, the database may "
+                                 f"have been restored. Requesting all of them")
+                        full_nb_data = self.request(nb_object_class)
+                        if full_nb_data.get("results") is None:
+                            log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
+                            do_error_exit("Reading data from NetBox failed.")
+                        break
 
             # read a full set from NetBox
             nb_objects = list()
@@ -633,6 +833,10 @@ class NetBoxHandler:
             # unset data if requested
             if unset is True:
 
+                # all sources are parsed now, so it's known whether the hosts of a moving cluster follow it
+                if isinstance(this_object, NBCluster):
+                    this_object.keep_scope_if_hosts_stay()
+
                 if len(this_object.unset_items) == 0:
                     continue
 
@@ -668,7 +872,10 @@ class NetBoxHandler:
             for key, value in this_object.data.items():
                 if key in this_object.updated_items:
 
-                    if isinstance(value, (NetBoxObject, NBObjectList)):
+                    if key in this_object.deferred_items and last_run is False:
+                        unresolved_dependency_data[key] = value
+
+                    elif isinstance(value, (NetBoxObject, NBObjectList)):
 
                         # resolve dependency issues in last run
                         # primary IP always set in last run
@@ -730,7 +937,11 @@ class NetBoxHandler:
             this_object.resolve_relations()
 
             if last_run is True and getattr(this_object, "deleted", False) is True:
-                self.request(nb_object_sub_class, req_type="DELETE", nb_id=this_object.nb_id)
+                if self.settings.prune_enabled is True:
+                    self.request(nb_object_sub_class, req_type="DELETE", nb_id=this_object.nb_id)
+                else:
+                    log.info(f"{nb_object_sub_class.name} '{this_object.get_display_name()}' is gone from its "
+                             f"source but pruning is disabled. Keeping it in NetBox.")
 
         # add class to resolved dependencies
         self.resolved_dependencies.add(nb_object_sub_class)
@@ -941,6 +1152,10 @@ class NetBoxHandler:
         """
         deletes all tags with primary tag in description and the attribute 'tagged_items' returned 0
         """
+
+        if self.settings.prune_enabled is False:
+            log.debug("Pruning disabled. Not deleting unused tags")
+            return
 
         self.query_current_data([NBTag])
 

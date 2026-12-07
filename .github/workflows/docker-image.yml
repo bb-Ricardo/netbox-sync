@@ -13,6 +13,9 @@ on:
       - module/**
       - netbox-sync.py
       - requirements.txt
+      - requirements-aws.txt
+      - requirements-ovirt.txt
+      - requirements-openstack.txt
   workflow_dispatch:
 
 jobs:

@@ -7,7 +7,12 @@
 #  For a copy, see file LICENSE.txt included in this
 #  repository or visit: <https://opensource.org/licenses/MIT>.
 
+from hcloud import HCloudException
+from packaging import version
+from requests.exceptions import RequestException
+
 from module.common.logging import get_logger
+from module.common.misc import do_error_exit
 from module.sources.common.source_base import SourceBase
 from module.sources.hetzner.client import HetznerClient
 from module.sources.hetzner.config import HetznerConfig
@@ -19,6 +24,7 @@ log = get_logger()
 
 from module.netbox.inventory import (
     NetBoxInventory,
+    NBTag,
     NBVM,
     NBSite,
     NBCluster,
@@ -37,6 +43,7 @@ class HetznerHandler(SourceBase):
     settings = HetznerConfig()
 
     dependent_netbox_objects = [
+        NBTag,
         NBVM,
         NBCluster,
         NBSite,
@@ -66,6 +73,15 @@ class HetznerHandler(SourceBase):
             log.info(f"Source '{name}' is currently disabled. Skipping")
             return
 
+        self.client = HetznerClient(token=self.settings.api_token)
+
+        try:
+            self.client.check_connection()
+        except (HCloudException, RequestException) as e:
+            log.error(f"Unable to connect to the Hetzner Cloud API for source '{name}': {e}")
+            log.info(f"Source '{name}' is currently unavailable. Skipping")
+            return
+
         self.init_successful = True
 
     @classmethod
@@ -74,13 +90,16 @@ class HetznerHandler(SourceBase):
 
     def apply(self):
 
-        token = self.settings.api_token
+        try:
+            self.sync_servers()
+        except (HCloudException, RequestException) as e:
+            # pruning is already decided and part of this source may be in the inventory,
+            # so stop the whole run instead of writing a partial sync to NetBox
+            message = f"Hetzner source '{self.name}': {e}. No NetBox writes or pruning will be performed."
+            log.error(message)
+            do_error_exit(message)
 
-        if not token:
-            self.log.error("Hetzner api_token not defined in settings.ini")
-            return
-
-        self.client = HetznerClient(token=token)
+    def sync_servers(self):
 
         servers = self.client.get_servers()
 
@@ -104,14 +123,21 @@ class HetznerHandler(SourceBase):
 
         cluster_name = f"Hetzner: {self.name}"
 
+        cluster_data = {
+            "name": cluster_name,
+            "type": cluster_type,
+        }
+
+        # clusters are scoped since NetBox 4.2, before they had a site
+        if version.parse(self.inventory.netbox_api_version) >= version.parse("4.2.0"):
+            cluster_data["scope_type"] = "dcim.site"
+            cluster_data["scope_id"] = site
+        else:
+            cluster_data["site"] = site
+
         cluster = self.inventory.add_update_object(
             NBCluster,
-            data={
-                "name": cluster_name,
-                "type": cluster_type,
-                "scope_type": 17,
-                "scope_id": site,
-            },
+            data=cluster_data,
             source=self,
         )
 
