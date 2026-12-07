@@ -833,6 +833,10 @@ class NetBoxHandler:
             # unset data if requested
             if unset is True:
 
+                # all sources are parsed now, so it's known whether the hosts of a moving cluster follow it
+                if isinstance(this_object, NBCluster):
+                    this_object.keep_scope_if_hosts_stay()
+
                 if len(this_object.unset_items) == 0:
                     continue
 
@@ -868,7 +872,10 @@ class NetBoxHandler:
             for key, value in this_object.data.items():
                 if key in this_object.updated_items:
 
-                    if isinstance(value, (NetBoxObject, NBObjectList)):
+                    if key in this_object.deferred_items and last_run is False:
+                        unresolved_dependency_data[key] = value
+
+                    elif isinstance(value, (NetBoxObject, NBObjectList)):
 
                         # resolve dependency issues in last run
                         # primary IP always set in last run

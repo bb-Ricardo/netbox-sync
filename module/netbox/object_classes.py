@@ -397,6 +397,8 @@ class NetBoxObject:
         self.nb_id = 0
         self.updated_items = list()
         self.unset_items = list()
+        # updated items which are only sent to NetBox in the last update run
+        self.deferred_items = list()
         self.source = source
         self.deleted = False
         self._original_data = dict()
@@ -2044,11 +2046,115 @@ class NBCluster(NetBoxObject):
             "tags": NBTagList,
             "custom_fields": NBCustomField
         }
+        # the scope this cluster has in NetBox, it tells a move apart from a first scope
+        self.netbox_scope = dict()
         super().__init__(*args, **kwargs)
 
     def update(self, data=None, read_from_netbox=False, source=None):
 
+        scope_before = self.get_scope()
+
         super().update(data=data, read_from_netbox=read_from_netbox, source=source)
+
+        if read_from_netbox is True:
+            self.netbox_scope = dict(zip(self.scope_attributes, self.get_scope()))
+            return
+
+        if self.is_new is True or self.get_scope() == scope_before:
+            return
+
+        # NetBox < 4.2 keeps the site of a cluster in "site"
+        scope_keys = ["site"] if "site" in self.updated_items else ["scope_type", "scope_id"]
+        if not any(key in self.updated_items for key in scope_keys):
+            return
+
+        # NetBox rejects a new site of a cluster while its hosts are in another site, and it rejects
+        # a new site of the hosts and VMs while their cluster is in another site. So the old scope is
+        # cleared in the first update run, the hosts and VMs follow in the regular run and the new
+        # scope is set in the last run. A cluster which gets its first scope only waits for the last run.
+        for key in scope_keys:
+            if key not in self.updated_items:
+                self.updated_items.append(key)
+            if key not in self.deferred_items:
+                self.deferred_items.append(key)
+
+        # a cluster without a scope in NetBox gets its first one, there is nothing to clear
+        netbox_scope_name = self.get_scope_name(self.netbox_scope)
+        if netbox_scope_name is None or all(key in self.unset_items for key in scope_keys):
+            return
+
+        log.info(f"{self.name.capitalize()} '{self.get_display_name()}' moves from '{netbox_scope_name}' to "
+                 f"'{self.get_scope_name()}'. Clearing its scope first, so its hosts and VMs can follow.")
+        for key in scope_keys:
+            if key not in self.unset_items:
+                self.unset_items.append(key)
+
+    def keep_scope_if_hosts_stay(self):
+        """
+        Don't clear the scope of a moving cluster if one of its hosts stays in another site.
+        NetBox would reject the new scope and the cluster would be left without one.
+        """
+
+        scope_keys = [key for key in ["scope_type", "scope_id", "site"]
+                      if key in self.unset_items and key in self.deferred_items]
+        if len(scope_keys) == 0:
+            return
+
+        site = self.data.get("site")
+        if site is None and self.data.get("scope_type") in ["dcim.site", "dcim.location"]:
+            site = self.data.get("scope_id")
+        if isinstance(site, NBLocation):
+            site = site.data.get("site")
+        if not isinstance(site, NBSite):
+            return
+
+        site_name = site.get_display_name()
+        hosts = [host.get_display_name() for host in self.inventory.get_all_items(NBDevice)
+                 if host.data.get("cluster") is self and host.get_site_name() != site_name]
+        if len(hosts) == 0:
+            return
+
+        for key in scope_keys:
+            self.unset_items.remove(key)
+        log.warning(f"{self.name.capitalize()} '{self.get_display_name()}' can't move to '{site_name}' while "
+                    f"its hosts {', '.join(sorted(hosts))} stay in another site. Keeping its current scope.")
+
+    scope_attributes = ["site", "scope_type", "scope_id"]
+
+    def get_scope(self):
+        """
+        Returns the values of the scope attributes of this cluster as a tuple
+        """
+
+        return tuple(self.data.get(key) for key in self.scope_attributes)
+
+    def get_scope_name(self, data=None):
+        """
+        Returns the name of the site, or the scope on NetBox >= 4.2, of this cluster, or None
+        """
+
+        if data is None:
+            data = self.data
+
+        scope = data.get("site")
+        scope_class = NBSite
+        if scope is None and data.get("scope_type"):
+            scope = data.get("scope_id")
+            scope_class = self.mapping.get(data.get("scope_type"))
+
+        if isinstance(scope, dict):
+            if scope.get("name") is not None:
+                return scope.get("name")
+            scope = scope.get("id")
+        if isinstance(scope, int) and scope_class is not None:
+            scope = self.inventory.get_by_id(scope_class, nb_id=scope) or scope
+
+        if isinstance(scope, NetBoxObject):
+            return scope.get_display_name()
+        if scope is not None:
+            return str(scope)
+
+        return None
 
     def resolve_relations(self):
         log.debug2(f"Resolving relations for {self.name} '{self.get_display_name()}'")
