@@ -998,6 +998,50 @@ class NetBoxHandler:
         NBDevice.add_status_choice(grab(self.settings, "orphaned_device_status"))
         NBVM.add_status_choice(grab(self.settings, "orphaned_vm_status"))
 
+    def belongs_to_orphaned_device(self, this_object):
+        """
+        Return True if this object is an orphaned device or a part of one: its interfaces, the
+        IP and MAC addresses assigned to them, inventory items, power ports, module bays,
+        modules and cables (this program only adds cables between device interfaces).
+
+        A stale part of a device a source still reports (a removed NIC, a replaced DIMM) doesn't
+        count, it is pruned as before.
+
+        Parameters
+        ----------
+        this_object: NetBoxObject
+            the object to check
+
+        Returns
+        -------
+        bool: True if the object is an orphaned device or a part of one
+        """
+
+        devices = list()
+        if isinstance(this_object, NBDevice):
+            devices.append(this_object)
+
+        elif isinstance(this_object, (NBInterface, NBInventoryItem, NBPowerPort, NBModuleBay, NBModule)):
+            devices.append(grab(this_object, "data.device"))
+
+        elif isinstance(this_object, (NBIPAddress, NBMACAddress)):
+            devices.append(this_object.get_device_vm())
+
+        elif isinstance(this_object, NBCable):
+            terminations = (grab(this_object, "data.a_terminations") or list()) + \
+                           (grab(this_object, "data.b_terminations") or list())
+            for termination in terminations:
+                if not isinstance(termination, dict) or termination.get("object_type") != NBInterface.object_type:
+                    continue
+                interface = self.inventory.get_by_id(NBInterface, nb_id=termination.get("object_id"))
+                devices.append(grab(interface, "data.device"))
+
+        for device in devices:
+            if isinstance(device, NBDevice) and device.source is None and self.orphaned_tag in device.get_tags():
+                return True
+
+        return False
+
     def prune_data(self):
         """
         Prune objects in NetBox if they are no longer present in any source.
@@ -1010,6 +1054,10 @@ class NetBoxHandler:
             return
 
         log.info("Pruning orphaned data in NetBox")
+
+        prune_devices = grab(self.settings, "prune_devices", fallback=True)
+        if prune_devices is False:
+            log.info("Orphaned devices and their parts are kept ('prune_devices' is false)")
 
         disabled_sources_tags = \
             [x.source_tag for x in self.inventory.source_list if grab(x, "settings.enabled", fallback=False) is False]
@@ -1036,6 +1084,11 @@ class NetBoxHandler:
                 if date_last_update is None:
                     continue
 
+                if prune_devices is False and self.belongs_to_orphaned_device(this_object) is True:
+                    log.debug2(f"Object '{this_object.get_display_name()}' belongs to an orphaned device and "
+                               f"'prune_devices' is false. Skipping pruning.")
+                    continue
+
                 if bool(set(this_object_tags).intersection(disabled_sources_tags)) is True:
                     log.debug2(f"Object '{this_object.get_display_name()}' was added "
                                f"from a currently disabled source. Skipping pruning.")
@@ -1059,6 +1112,11 @@ class NetBoxHandler:
                     continue
 
                 days_since_last_update = (today - last_updated).days
+
+                # the prune delay starts when the object is tagged orphaned. If NetBox refused the
+                # update which tagged it in this run, last_updated is the date of an older change
+                if getattr(this_object, "orphaned_in_this_run", False) is True:
+                    days_since_last_update = 0
 
                 # it seems we need to delete this object
                 if last_updated is not None and days_since_last_update >= self.settings.prune_delay_in_days:
