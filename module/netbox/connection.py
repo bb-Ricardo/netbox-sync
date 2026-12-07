@@ -698,7 +698,7 @@ class NetBoxHandler:
                 log.debug(f"Requesting a brief list of {nb_object_class.name}s from NetBox")
                 brief_params = {"brief": 1, "limit": 500}
                 if version.parse(self.inventory.netbox_api_version) >= version.parse("4.0"):
-                    brief_params["fields"] = "id"
+                    brief_params["fields"] = "id,last_updated"
                 brief_nb_data = self.request(nb_object_class, params=brief_params)
                 log.debug("NetBox returned %d results." % len(brief_nb_data.get("results", list())))
 
@@ -709,6 +709,25 @@ class NetBoxHandler:
                 if brief_nb_data.get("results") is None or updated_nb_data.get("results") is None:
                     log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
                     do_error_exit("Reading data from NetBox failed.")
+
+                # An object which didn't change since the cache was written is in the cache with the same
+                # last_updated. If it isn't, the database is not the one the cache was built from (restored
+                # from an older backup, or another NetBox) and no cached object can be trusted.
+                cached_last_updated = {x.get("id"): x.get("last_updated") for x in cached_nb_data}
+                changed_ids = {x.get("id") for x in updated_nb_data.get("results")}
+                for brief_object in brief_nb_data.get("results"):
+                    object_id = brief_object.get("id")
+                    if object_id in changed_ids:
+                        continue
+                    if object_id not in cached_last_updated or brief_object.get("last_updated") not in \
+                            [None, cached_last_updated.get(object_id)]:
+                        log.info(f"Cached '{nb_object_class.name}' objects don't match NetBox, the database may "
+                                 f"have been restored. Requesting all of them")
+                        full_nb_data = self.request(nb_object_class)
+                        if full_nb_data.get("results") is None:
+                            log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
+                            do_error_exit("Reading data from NetBox failed.")
+                        break
 
             # read a full set from NetBox
             nb_objects = list()
