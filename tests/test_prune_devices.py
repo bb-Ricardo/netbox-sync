@@ -129,8 +129,63 @@ def orphans(inventory):
     return parts, vm_parts
 
 
+@pytest.fixture
+def stale_parts_of_a_reported_host(inventory):
+    """
+    A host a source still reports, with parts this run didn't report anymore: a NIC that was
+    removed, the old address and MAC of a vmk, a replaced DIMM, a removed power supply and the
+    cable to a switch port the NIC isn't connected to anymore.
+    """
+
+    source = make_source(inventory)
+    site = inventory.add_object(NBSite, data={"id": 2, "name": "site2"}, read_from_netbox=True)
+
+    host = inventory.add_object(NBDevice, data={"id": 50, "name": "esxi02", "site": site,
+                                                "last_updated": LONG_AGO}, read_from_netbox=True)
+    host.add_tags([NetBoxHandler.primary_tag, source.source_tag])
+    host.source = source
+    vmk = inventory.add_object(NBInterface, data={"id": 51, "name": "vmk0", "device": host},
+                               read_from_netbox=True)
+    vmk.add_tags([NetBoxHandler.primary_tag, source.source_tag])
+    vmk.source = source
+
+    # a switch this program doesn't sync
+    switch = inventory.add_object(NBDevice, data={"id": 60, "name": "switch02", "site": site},
+                                  read_from_netbox=True)
+    inventory.add_object(NBInterface, data={"id": 61, "name": "Ethernet1/1", "device": switch},
+                         read_from_netbox=True)
+
+    stale = {
+        "removed NIC": orphaned(inventory, NBInterface, 52, name="vmnic3", device=host),
+        "old vmk address": orphaned(inventory, NBIPAddress, 53, address="10.0.0.5/24",
+                                    assigned_object_type="dcim.interface", assigned_object_id=vmk),
+        "old vmk MAC": orphaned(inventory, NBMACAddress, 54, mac_address="00:00:00:00:00:05",
+                                assigned_object_type="dcim.interface", assigned_object_id=vmk),
+        "replaced DIMM": orphaned(inventory, NBInventoryItem, 55, name="DIMM A1", device=host),
+        "removed power supply": orphaned(inventory, NBPowerPort, 56, name="PSU 2", device=host),
+        "old cable": orphaned(inventory, NBCable, 57, label="esxi02 vmk0",
+                              a_terminations=[{"object_type": "dcim.interface", "object_id": 51}],
+                              b_terminations=[{"object_type": "dcim.interface", "object_id": 61}]),
+    }
+    return host, stale
+
+
 def deleted_ids(handler):
     return {nb_id for _, nb_id in handler.deleted}
+
+
+def test_prune_devices_false_still_prunes_stale_parts_of_a_reported_device(inventory,
+                                                                         stale_parts_of_a_reported_host):
+    """Only an orphaned device keeps its parts. A device a source reports loses its stale ones."""
+
+    host, stale = stale_parts_of_a_reported_host
+    handler = make_netbox_handler(inventory, prune_devices=False)
+
+    handler.prune_data()
+
+    pruned = {name for name, o in stale.items() if o.nb_id in deleted_ids(handler)}
+    assert pruned == set(stale), f"kept: {sorted(set(stale) - pruned)}"
+    assert host.nb_id not in deleted_ids(handler)
 
 
 def test_by_default_orphaned_devices_are_pruned_as_before(inventory, orphans):

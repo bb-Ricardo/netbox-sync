@@ -987,12 +987,14 @@ class NetBoxHandler:
                             log.error(f"Unfortunately updated item {key} for object "
                                       f"{this_object.get_display_name()} could not be fully resolved: {repr(value)}")
 
-    @staticmethod
-    def is_device_object(this_object):
+    def belongs_to_orphaned_device(self, this_object):
         """
-        Return True if this object is a device or belongs to one: its interfaces, the IP and
-        MAC addresses assigned to them, inventory items, power ports, module bays, modules and
-        cables (this program only adds cables between device ports).
+        Return True if this object is an orphaned device or a part of one: its interfaces, the
+        IP and MAC addresses assigned to them, inventory items, power ports, module bays,
+        modules and cables (this program only adds cables between device interfaces).
+
+        A stale part of a device a source still reports (a removed NIC, a replaced DIMM) doesn't
+        count, it is pruned as before.
 
         Parameters
         ----------
@@ -1001,15 +1003,31 @@ class NetBoxHandler:
 
         Returns
         -------
-        bool: True if the object is a device or a part of one
+        bool: True if the object is an orphaned device or a part of one
         """
 
-        if isinstance(this_object, (NBDevice, NBInterface, NBInventoryItem, NBPowerPort,
-                                    NBModuleBay, NBModule, NBCable)):
-            return True
+        devices = list()
+        if isinstance(this_object, NBDevice):
+            devices.append(this_object)
 
-        if isinstance(this_object, (NBIPAddress, NBMACAddress)):
-            return isinstance(this_object.get_device_vm(), NBDevice)
+        elif isinstance(this_object, (NBInterface, NBInventoryItem, NBPowerPort, NBModuleBay, NBModule)):
+            devices.append(grab(this_object, "data.device"))
+
+        elif isinstance(this_object, (NBIPAddress, NBMACAddress)):
+            devices.append(this_object.get_device_vm())
+
+        elif isinstance(this_object, NBCable):
+            terminations = (grab(this_object, "data.a_terminations") or list()) + \
+                           (grab(this_object, "data.b_terminations") or list())
+            for termination in terminations:
+                if not isinstance(termination, dict) or termination.get("object_type") != NBInterface.object_type:
+                    continue
+                interface = self.inventory.get_by_id(NBInterface, nb_id=termination.get("object_id"))
+                devices.append(grab(interface, "data.device"))
+
+        for device in devices:
+            if isinstance(device, NBDevice) and device.source is None and self.orphaned_tag in device.get_tags():
+                return True
 
         return False
 
@@ -1055,8 +1073,8 @@ class NetBoxHandler:
                 if date_last_update is None:
                     continue
 
-                if prune_devices is False and self.is_device_object(this_object) is True:
-                    log.debug2(f"Object '{this_object.get_display_name()}' belongs to a device and "
+                if prune_devices is False and self.belongs_to_orphaned_device(this_object) is True:
+                    log.debug2(f"Object '{this_object.get_display_name()}' belongs to an orphaned device and "
                                f"'prune_devices' is false. Skipping pruning.")
                     continue
 

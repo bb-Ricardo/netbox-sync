@@ -141,7 +141,8 @@ class NetBoxConfig(ConfigBase):
                          addresses, inventory items, power ports, module bays, modules and cables) are
                          tagged as orphaned but never deleted, while orphaned virtual machines are still
                          pruned. A VM which is gone from its source is gone; a device can still exist
-                         (removed from a vCenter, BMC unreachable)
+                         (removed from a vCenter, BMC unreachable). Stale parts of a device a source
+                         still reports (a removed NIC, a replaced DIMM) are pruned as before
                          """,
                          default_value=True),
 
