@@ -68,7 +68,9 @@ class CheckRedfishConfig(ConfigBase):
                          bool,
                          description="""model discovered hardware components (CPUs, memory, drives,
                          controllers, NICs, ...) as NetBox modules instead of the deprecated inventory
-                         items. Requires NetBox >= 4.3, on older versions inventory items are used""",
+                         items. Requires NetBox >= 4.3, on older versions inventory items are used.
+                         Existing module types, e.g. from the device type library, are only reused
+                         (matched by part number or reported name) with NetBox >= 4.6""",
                          default_value=False),
 
             ConfigOption("overwrite_power_supply_name",

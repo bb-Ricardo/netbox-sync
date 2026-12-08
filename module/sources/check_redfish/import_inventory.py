@@ -22,6 +22,7 @@ from module.common.logging import get_logger
 from module.common.misc import grab, get_string_or_none
 from module.common.support import normalize_mac_address
 from module.netbox.inventory import NetBoxInventory
+from module.netbox.manufacturer_mapping import sanitize_manufacturer_name
 from module.netbox import *
 
 # NetBox stores dcim.modulebay.name at 64 chars. A longer name is shortened to a prefix plus a
@@ -880,6 +881,8 @@ class CheckRedfish(SourceBase):
                 continue
 
             name = get_string_or_none(grab(sc, "name"))
+            # the name as reported, name is changed further down
+            product_name = name
             model = get_string_or_none(grab(sc, "model"))
             location = get_string_or_none(grab(sc, "location"))
             logical_drive_ids = grab(sc, "logical_drive_ids", fallback=list())
@@ -907,6 +910,7 @@ class CheckRedfish(SourceBase):
                 "manufacturer": get_string_or_none(grab(sc, "manufacturer")),
                 "model": model,
                 "full_name": name or "None",
+                "product_name": product_name,
                 "serial": get_string_or_none(grab(sc, "serial")),
                 "firmware": get_string_or_none(grab(sc, "firmware")),
                 "health": get_string_or_none(grab(sc, "health_status")),
@@ -959,6 +963,8 @@ class CheckRedfish(SourceBase):
                 continue
 
             adapter_name = get_string_or_none(grab(adapter, "name"))
+            # the name as reported, adapter_name is changed further down
+            product_name = adapter_name
             adapter_id = get_string_or_none(grab(adapter, "id"))
             model = get_string_or_none(grab(adapter, "model"))
             firmware = get_string_or_none(grab(adapter, "firmware"))
@@ -1006,6 +1012,7 @@ class CheckRedfish(SourceBase):
                 "manufacturer": manufacturer,
                 "bay_name": stable_bay_name,
                 "full_name": name,
+                "product_name": product_name,
                 "model": model,
                 "serial": serial,
                 "part_number": get_string_or_none(grab(adapter, "part_number")),
@@ -1565,8 +1572,18 @@ class CheckRedfish(SourceBase):
         # a type is a catalog entry shared by identical parts. Without a model or part number
         # the component class is the closest thing to one; the instance name would create a new
         # type for every fan and drive in the fleet
-        model = item_data.get("model") or part_number or item_data.get("inventory_type") or \
-            item_data.get("full_name")
+        reported_model = item_data.get("model") or part_number
+        model = reported_model or item_data.get("inventory_type") or item_data.get("full_name")
+
+        # a type found by part number or product name exists already, e.g. from the device type
+        # library. It was not created by this source, so it is used as it is and never updated.
+        # A fallback model like 'NIC' is shared by all parts without model and part number, so
+        # its type existing must not stop the lookup for a part that does have a product name
+        if reported_model is None or self.inventory.get_by_data(NBModuleType, data={"model": model}) is None:
+            existing_module_type = self.find_existing_module_type(item_data)
+            if existing_module_type is not None:
+                return existing_module_type
+
         module_type_data = {"model": model}
         if part_number is not None:
             module_type_data["part_number"] = part_number
@@ -1583,6 +1600,84 @@ class CheckRedfish(SourceBase):
             module_type_data["manufacturer"] = {"name": manufacturer}
 
         return self.inventory.add_update_object(NBModuleType, data=module_type_data, source=self)
+
+    def find_existing_module_type(self, item_data: dict) -> NBModuleType | None:
+        """
+        Find a module type this source did not create, which describes the reported part.
+
+        Looked up in this order, each step only if the previous one found nothing:
+          1. exactly one module type with the reported part number. If there are several, only
+             the ones of the reported manufacturer count
+          2. exactly one module type whose model is the product name Redfish reports
+
+        Only exact matches count. The fallbacks resolve_module_type() uses for the model (the
+        inventory type like 'NIC', the display name) are never looked up.
+
+        A module of such a type must be created without replicating the type's template
+        components, which NetBox only supports from 4.6 on. On older versions nothing is looked
+        up and the source keeps using its own module types.
+
+        Parameters
+        ----------
+        item_data: dict
+            the data of the discovered component
+
+        Returns
+        -------
+        NBModuleType, None: the matching module type or None
+        """
+
+        if self.inventory.can_disable_module_replication() is False:
+            if getattr(self, "_logged_module_type_lookup_skipped", False) is False:
+                log.debug(f"NetBox {self.inventory.netbox_api_version} can't create modules without replicating "
+                          f"the template components of their module type. Existing module types are only "
+                          f"reused with NetBox {self.inventory.module_replication_control_min_version} or newer")
+                self._logged_module_type_lookup_skipped = True
+            return None
+
+        # only types read from NetBox. A type created earlier in this run for another part would
+        # otherwise catch every later part with the same part number or name, depending on the order
+        module_types = [x for x in self.inventory.get_all_items(NBModuleType) if x.is_new is False]
+
+        part_number = item_data.get("part_number")
+        if part_number is not None:
+            candidates = [x for x in module_types if grab(x, "data.part_number") == part_number]
+
+            manufacturer = sanitize_manufacturer_name(item_data.get("manufacturer"))
+            if len(candidates) > 1 and manufacturer is not None:
+                candidates = [x for x in candidates
+                              if sanitize_manufacturer_name(grab(x, "data.manufacturer.data.name")) == manufacturer]
+
+            if len(candidates) == 1:
+                return self.log_existing_module_type_match(candidates[0], "part number", part_number)
+
+        product_name = item_data.get("product_name")
+        if product_name is not None:
+            candidates = [x for x in module_types if grab(x, "data.model") == product_name]
+
+            if len(candidates) == 1:
+                return self.log_existing_module_type_match(candidates[0], "name", product_name)
+
+        return None
+
+    def log_existing_module_type_match(self, module_type: NBModuleType, match_by: str, value: str) -> NBModuleType:
+        """
+        Log once per run which existing module type a reported part was matched to, and how.
+        """
+
+        logged_matches = getattr(self, "_logged_module_type_matches", None)
+        if logged_matches is None:
+            logged_matches = self._logged_module_type_matches = set()
+
+        if (module_type, match_by, value) not in logged_matches:
+            log.info(f"Using existing module type '{module_type.get_display_name()}' for parts with "
+                     f"{match_by} '{value}'")
+            logged_matches.add((module_type, match_by, value))
+
+        # the type is used, not managed: installing a module of it must not tag it as synced
+        module_type.claimed_by_reference = False
+
+        return module_type
 
     def update_module(self, item_data: dict, module_object: NBModule = None):
         """

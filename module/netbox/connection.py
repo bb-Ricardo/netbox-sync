@@ -912,6 +912,12 @@ class NetBoxHandler:
                     req_type = "PATCH"
                     action = "Updating"
 
+                # sources create the components of a module themselves, so NetBox must not add the
+                # module type's template components as well. The field is write only and only
+                # evaluated on create, so it is neither part of the data model nor sent on update
+                elif isinstance(this_object, NBModule) and self.inventory.can_disable_module_replication():
+                    data_to_patch["replicate_components"] = False
+
                 log.info("%s NetBox '%s' object '%s' with data: %s" %
                          (action, this_object.name, this_object.get_display_name(), data_to_patch))
 
