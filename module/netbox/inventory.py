@@ -9,6 +9,7 @@
 
 import json
 import asyncio
+from packaging import version
 from ipaddress import IPv4Address, IPv6Address, IPv4Network, IPv6Network, IPv4Interface, IPv6Interface
 
 from module.netbox import *
@@ -269,6 +270,9 @@ class NetBoxInventory:
 
     # track NetBox API version and provided it for all sources
     netbox_api_version = "0.0.0"
+
+    # first NetBox version whose API accepts 'replicate_components' when a module is created
+    module_replication_control_min_version = "4.6"
 
     def __new__(cls):
         it = cls.__dict__.get("__it__")
@@ -739,6 +743,24 @@ class NetBoxInventory:
                 this_object.resolve_relations()
 
         log.debug("Finished resolving relations")
+
+    def can_disable_module_replication(self) -> bool:
+        """
+        Return True if modules can be created without replicating the component templates of
+        their module type.
+
+        The API accepts 'replicate_components' from NetBox 4.6 on. Older versions drop the field
+        without an error and always replicate the templates. Sources must only install modules
+        of a module type they did not create themselves (e.g. from the device type library) if
+        this returns True, otherwise NetBox adds the type's template components next to the
+        ones the source manages, or refuses '{module}' placeholders in a bay without a position.
+
+        Returns
+        -------
+        bool: True if 'replicate_components' is honored by this NetBox version
+        """
+
+        return version.parse(self.netbox_api_version) >= version.parse(self.module_replication_control_min_version)
 
     def get_all_items(self, object_type):
         """
