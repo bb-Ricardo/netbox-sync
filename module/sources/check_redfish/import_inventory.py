@@ -22,6 +22,7 @@ from module.common.logging import get_logger
 from module.common.misc import grab, get_string_or_none
 from module.common.support import normalize_mac_address
 from module.netbox.inventory import NetBoxInventory
+from module.netbox.manufacturer_mapping import sanitize_manufacturer_name
 from module.netbox import *
 
 # NetBox stores dcim.modulebay.name at 64 chars. A longer name is shortened to a prefix plus a
@@ -1634,15 +1635,18 @@ class CheckRedfish(SourceBase):
                 self._logged_module_type_lookup_skipped = True
             return None
 
-        module_types = self.inventory.get_all_items(NBModuleType)
+        # only types read from NetBox. A type created earlier in this run for another part would
+        # otherwise catch every later part with the same part number or name, depending on the order
+        module_types = [x for x in self.inventory.get_all_items(NBModuleType) if x.is_new is False]
 
         part_number = item_data.get("part_number")
         if part_number is not None:
             candidates = [x for x in module_types if grab(x, "data.part_number") == part_number]
 
-            manufacturer = item_data.get("manufacturer")
+            manufacturer = sanitize_manufacturer_name(item_data.get("manufacturer"))
             if len(candidates) > 1 and manufacturer is not None:
-                candidates = [x for x in candidates if grab(x, "data.manufacturer.data.name") == manufacturer]
+                candidates = [x for x in candidates
+                              if sanitize_manufacturer_name(grab(x, "data.manufacturer.data.name")) == manufacturer]
 
             if len(candidates) == 1:
                 return self.log_existing_module_type_match(candidates[0], "part number", part_number)
@@ -1669,6 +1673,9 @@ class CheckRedfish(SourceBase):
             log.info(f"Using existing module type '{module_type.get_display_name()}' for parts with "
                      f"{match_by} '{value}'")
             logged_matches.add((module_type, match_by, value))
+
+        # the type is used, not managed: installing a module of it must not tag it as synced
+        module_type.claimed_by_reference = False
 
         return module_type
 

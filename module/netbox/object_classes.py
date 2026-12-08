@@ -400,6 +400,10 @@ class NetBoxObject:
         # updated items which are only sent to NetBox in the last update run
         self.deferred_items = list()
         self.source = source
+        # an object referenced by an object of a source is claimed by that source as well and gets
+        # its tags. Objects the source only uses but doesn't manage (e.g. a module type from the
+        # device type library) set this to False
+        self.claimed_by_reference = True
         self.deleted = False
         self._original_data = dict()
 
@@ -737,7 +741,8 @@ class NetBoxObject:
                     value = self.inventory.add_update_object(defined_value_type, data=value, source=source)
 
                 # add source if currently undefined (read from NetBox)
-                value.set_source(source)
+                if value.claimed_by_reference is True:
+                    value.set_source(source)
 
             # add to parsed data dict
             parsed_data[key] = value
