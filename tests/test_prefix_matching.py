@@ -183,3 +183,62 @@ def test_the_prefix_of_the_own_site_wins_over_the_global_one(inventory, source, 
     ip_objects = sync_ip(source, vm, nic, "10.40.232.163/22")
 
     assert ip_objects[0].data.get("vrf") is site_vrf
+
+
+# The same prefix can exist in more than one VRF, e.g. a 192.168.0.0/16 aggregate per VRF. The longest
+# match alone can't tell them apart: the last one read from NetBox used to win, without a warning.
+
+def test_all_longest_prefixes_of_every_vrf_are_returned(inventory, source):
+    first = add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    second = add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    add_prefix(inventory, "192.0.0.0/8")
+    source.inventory.resolve_relations()
+
+    assert source.return_longest_matching_prefixes_for_ip(ip_address("192.168.2.80")) == [first, second]
+    assert find(source, "192.168.2.80") is second
+
+
+def add_vrfs(inventory, *names):
+    return [inventory.add_object(NBVRF, data={"id": i, "name": name}, read_from_netbox=True)
+            for i, name in enumerate(names, start=2)]
+
+
+def test_an_ip_matching_a_prefix_of_several_vrfs_gets_no_vrf(inventory, source, site, caplog):
+    add_vrfs(inventory, "a", "b")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects[0].data.get("vrf") is None
+    assert "matches prefix '192.168.0.0/16' in more than one VRF (a, b)" in caplog.text
+
+
+def test_the_vrf_the_ip_already_has_on_the_interface_is_kept(inventory, source, site):
+    vrf_a, vrf_b = add_vrfs(inventory, "a", "b")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    ip = inventory.add_object(NBIPAddress, data={
+        "address": "192.168.2.80/24", "vrf": {"id": 2, "name": "a"},
+        "assigned_object_type": "virtualization.vminterface", "assigned_object_id": nic,
+    }, read_from_netbox=True)
+    inventory.resolve_relations()
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects == [ip]
+    assert ip.data.get("vrf") is vrf_a
+
+
+def test_the_same_prefix_twice_in_one_vrf_is_not_ambiguous(inventory, source, site, caplog):
+    vrf_a, = add_vrfs(inventory, "a")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects[0].data.get("vrf") is vrf_a
+    assert "more than one VRF" not in caplog.text

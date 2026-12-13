@@ -74,7 +74,9 @@ def scan_longest_prefix(inv, ip, site_object):
 
 
 def indexed_longest_prefix(inv, ip, site_name):
-    return SourceBase.return_longest_matching_prefix_for_ip(SimpleNamespace(inventory=inv), ip, site_name)
+    source = SourceBase()
+    source.inventory = inv
+    return source.return_longest_matching_prefix_for_ip(ip, site_name)
 
 
 @pytest.fixture
