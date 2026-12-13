@@ -1832,6 +1832,52 @@ class VMWareHandler(SourceBase):
 
         return False
 
+    def update_virtual_disks(self, device_vm_object, disk_data):
+        """
+        Pair the virtual disks of a VM in NetBox with the discovered ones and update them.
+
+        A disk keeps the NetBox object of the same name. The remaining ones are paired
+        in disk order and the NetBox object is renamed. A virtual disk name is unique
+        per VM in NetBox: as every name on both sides is paired first, the leftovers are
+        only renamed to names no disk of the VM has in NetBox.
+
+        Parameters
+        ----------
+        device_vm_object: NBVM
+            the VM the disks belong to
+        disk_data: list
+            data of the discovered disks
+        """
+
+        def disk_order(name):
+            # "Hard disk 2" before "Hard disk 10"
+            return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", str(name))]
+
+        existing_disks = {grab(disk, "data.name"): disk for disk in device_vm_object.get_virtual_disks()}
+
+        unmatched_discovered = list()
+        for discovered in disk_data:
+            existing = existing_disks.pop(discovered.get("name"), None)
+            if existing is None:
+                unmatched_discovered.append(discovered)
+            else:
+                existing.update(data=discovered, source=self)
+
+        disk_zip_list = zip_longest(
+            sorted(existing_disks.values(), key=lambda x: disk_order(grab(x, "data.name"))),
+            sorted(unmatched_discovered, key=lambda x: disk_order(x.get("name"))),
+            fillvalue="X")
+
+        for existing, discovered in disk_zip_list:
+            if existing == "X":
+                self.inventory.add_object(NBVirtualDisk, source=self,
+                                          data={**discovered, **{"virtual_machine": device_vm_object}}, )
+            elif discovered == "X":
+                log.info(f"{existing.name} '{existing.get_display_name(including_second_key=True)}' has been deleted")
+                existing.deleted = True
+            else:
+                existing.update(data=discovered, source=self)
+
     def add_device_vm_to_inventory(self, object_type, object_data, pnic_data=None, vnic_data=None,
                                    nic_ips=None, p_ipv4=None, p_ipv6=None, vmware_object=None, disk_data=None,
                                    fc_hba_data=None, vcenter_tags_unknown=False):
@@ -2107,24 +2153,7 @@ class VMWareHandler(SourceBase):
                         break
             
             if not skip_disk_sync:
-                # create pairs of existing and discovered disks.
-                # currently these disks are only used within the VM model. that's why we use this simple approach and
-                # just rewrite disk as they appear in order.
-                # otherwise we would need to implement a matching function like matching interfaces.
-                disk_zip_list = zip_longest(
-                    sorted(device_vm_object.get_virtual_disks(), key=lambda x: grab(x, "data.name")),
-                    sorted(disk_data, key=lambda x: x.get("name")),
-                    fillvalue="X")
-
-                for existing, discovered in disk_zip_list:
-                    if existing == "X":
-                        self.inventory.add_object(NBVirtualDisk, source=self,
-                                                  data={**discovered, **{"virtual_machine": device_vm_object}}, )
-                    elif discovered == "X":
-                        log.info(f"{existing.name} '{existing.get_display_name(including_second_key=True)}' has been deleted")
-                        existing.deleted = True
-                    else:
-                        existing.update(data=discovered, source=self)
+                self.update_virtual_disks(device_vm_object, disk_data)
 
         # compile all nic data into one dictionary
         if object_type == NBVM:
