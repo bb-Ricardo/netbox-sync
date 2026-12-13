@@ -168,7 +168,9 @@ class SourceBase:
 
             If there are interfaces which don't match at all then the unmatched interfaces will be
             matched 1:1. Sort both lists (unmatched current interfaces, unmatched new interfaces)
-            by name and assign them each other.
+            by name and assign them each other. Virtual and physical interfaces are paired
+            separately: a virtual interface (e.g. an ESXi vmk) never takes over a physical port,
+            which may have a cable NetBox doesn't allow on a virtual interface.
 
                 eth0 > vNIC 1
                 eth1 > vNIC 2
@@ -218,6 +220,7 @@ class SourceBase:
         }
 
         current_object_interface_names = list()
+        current_object_interface_types = dict()
 
         # current interfaces indexed by WWN for WWN matching, and the names of the Fibre
         # Channel ports among them, which never take part in the leftover 1:1 name pairing
@@ -260,6 +263,7 @@ class SourceBase:
             if int_name is not None:
                 current_object_interfaces[int_name] = interface
                 current_object_interface_names.append(int_name)
+                current_object_interface_types[int_name] = int_type
 
             if int_wwn is not None:
                 current_interfaces_by_wwn[str(int_wwn).upper()] = interface
@@ -272,6 +276,7 @@ class SourceBase:
                    (len(current_object_interface_names), device_vm_object.get_display_name()))
 
         unmatched_interface_names = list()
+        unmatched_interface_types = dict()
 
         for int_name, int_data in interface_data_dict.items():
 
@@ -338,6 +343,7 @@ class SourceBase:
             # no match found, we match the leftovers just by #1 -> #1, #2 -> #2, ...
             else:
                 unmatched_interface_names.append(int_name)
+                unmatched_interface_types[int_name] = int_type
 
         current_object_interface_names.sort()
         unmatched_interface_names.sort()
@@ -351,7 +357,12 @@ class SourceBase:
             leftover_current_interface_names = [name for name in current_object_interface_names
                                                 if name not in current_fc_interface_names]
 
-            matching_nics = dict(zip(unmatched_interface_names, leftover_current_interface_names))
+            matching_nics = dict()
+            for int_type in ["virtual", "physical"]:
+                matching_nics.update(zip(
+                    [x for x in unmatched_interface_names if unmatched_interface_types.get(x) == int_type],
+                    [x for x in leftover_current_interface_names if current_object_interface_types.get(x) == int_type]
+                ))
 
             for new_int, current_int in matching_nics.items():
                 current_int_object = current_object_interfaces.get(current_int)
