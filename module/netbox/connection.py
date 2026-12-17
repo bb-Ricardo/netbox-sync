@@ -607,7 +607,7 @@ class NetBoxHandler:
             cache_tainted = False
         else:
             if cached_version is not None:
-                log.info(f"Cache was build for NetBox version {cached_version} "
+                log.info(f"Cache was built for NetBox version {cached_version} "
                          f"which does not match discovered NetBox version {self.inventory.netbox_api_version}. "
                          f"Rebuilding cache.")
 
