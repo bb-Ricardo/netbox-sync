@@ -104,11 +104,6 @@ For example, the following supplemental policy enables all three:
 }
 ```
 
-**Current S3 discovery always requests bucket tags**, even when `tag_keys` is
-empty. Omitting `s3:GetBucketTagging` can therefore cause an authorization denial
-that skips the affected bucket and postpones orphaning/pruning for this source,
-as described below; it does not simply disable tag synchronization.
-
 Where your IAM policy supports resource-level permissions, restrict the
 resource-specific actions to the intended buckets, functions, and EKS resources.
 Listing actions still need their documented wildcard scope. No S3 object reads,
@@ -208,13 +203,22 @@ account_id = 123456789012
 permitted_subnets = 10.0.0.0/8, 2001:db8::/32
 vpc_vrf_relation = us-east-1/vpc-0123456789abcdef0 = Production VPC
 tag_keys = Environment, Owner
+tag_custom_field_mapping = Environment=Environment, Built-with=Built with
 tenant = Operations
 account_name = Production
 ```
 
 All options also support the application's usual `NBS_SOURCE_<index>_*`
-environment variables. `regions` and `tag_keys` accept YAML lists as well as
-comma-separated strings. Quote the account ID in YAML so it remains a string.
+environment variables. `regions`, `tag_keys`, and `tag_custom_field_mapping`
+accept YAML lists as well as comma-separated strings. The mapping is optional:
+its left side is an AWS tag key and its right side is a NetBox custom field
+label. For example, `Environment=Environment` copies an AWS tag value such as
+`Environment=prod` into the `Environment` text custom field. NetBox field names
+are normalized to slugs, so that field is stored under `environment`. Mapped
+fields are synchronized on EC2 VMs and on imported Lambda VMs, EKS clusters,
+and S3 bucket disks; a tag that disappears clears its mapped value. The mapping
+is independent of `tag_keys`, which controls NetBox tag creation. Quote the
+account ID in YAML so it remains a string.
 `python netbox-sync.py -g` generates the full configuration.
 
 ### Optional S3, Lambda, and EKS discovery
@@ -733,8 +737,10 @@ phases still proceed.
 
 Only explicitly selected `tag_keys` become tags (`AWS:<key>=<value>`). Their
 combined names must fit NetBox's 100-character limit. Existing unrelated NetBox
-tags are preserved. Metadata custom fields use the `aws_` prefix. Their names
-should not conflict with user-defined fields of incompatible types.
+tags are preserved. `tag_custom_field_mapping` can additionally copy selected
+AWS tag values into text custom fields on their resources. Metadata custom
+fields use the `aws_` prefix; mapped custom field names must not use that
+reserved prefix.
 
 Tag reconciliation uses the same inventory lookup as tag assignment. When that
 lookup reuses an existing NetBox tag with different capitalization, its existing
