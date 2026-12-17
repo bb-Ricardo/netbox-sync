@@ -62,6 +62,7 @@ class AWSHandler(SourceBase):
         config = AWSConfig()
         config.source_name = name
         self.settings = config.parse()
+        self.aws_tag_custom_field_names = {}
         self.set_source_tag()
         self.init_successful = False
         if not self.settings.enabled:
@@ -201,6 +202,14 @@ class AWSHandler(SourceBase):
         if any(len(tag) > 100 for tag in result):
             raise ValueError("AWS service tag exceeds the NetBox tag name limit (100 characters)")
         return result
+
+    def aws_tag_custom_fields(self, tags):
+        if tags is None:
+            return {}
+        return {
+            self.aws_tag_custom_field_names[tag_key]: tags.get(tag_key)
+            for tag_key in self.settings.tag_custom_field_mapping
+        }
 
     def reconcile_tags(self, item, tags):
         # Tag lookup can reuse an existing name with different capitalization.
@@ -342,33 +351,10 @@ class AWSHandler(SourceBase):
         return f"{name[:limit - 13]}-{suffix}"
 
     def service_object(self, object_type, identity, data):
-        """
-        Find the NetBox object of an AWS resource by its aws_resource_id. An object without that
-        ID is taken over if it is the only one with this name and parent, belongs to this source
-        and has no other aws_service, instead of ending in a name collision.
-        """
         fields = data["custom_fields"]
         fields["aws_metadata"] = json_safe(fields["aws_metadata"])
-        items = self.inventory.get_all_items(object_type)
-        matches = [item for item in items
+        matches = [item for item in self.inventory.get_all_items(object_type)
                    if (item.data.get("custom_fields") or {}).get("aws_resource_id") == identity]
-        parent = "virtual_machine" if object_type is NBVirtualDisk else "cluster" if object_type is NBVM else "group"
-        if not matches:
-            name_matches = [item for item in items
-                            if item.data.get("name") == data["name"] and
-                            item.data.get(parent) is data.get(parent)]
-            if len(name_matches) == 1:
-                candidate = name_matches[0]
-                candidate_fields = candidate.data.get("custom_fields") or {}
-                candidate_identity = candidate_fields.get("aws_resource_id")
-                candidate_service = candidate_fields.get("aws_service")
-                identity_missing = candidate_identity is None or (
-                    isinstance(candidate_identity, str) and not candidate_identity.strip())
-                service = (data.get("custom_fields") or {}).get("aws_service")
-                service_matches = candidate_service in (None, "", service)
-                source_managed = candidate.source is self or self.source_tag in candidate.get_tags()
-                if identity_missing and service_matches and source_managed:
-                    matches = [candidate]
         if len(matches) > 1:
             raise ValueError(f"Multiple NetBox {object_type.name} objects match AWS resource '{identity}'")
         if matches:
@@ -377,8 +363,9 @@ class AWSHandler(SourceBase):
                 raise ValueError(f"AWS resource '{identity}' belongs to another source")
             item.update(data=data, source=self)
         else:
+            parent = "virtual_machine" if object_type is NBVirtualDisk else "cluster" if object_type is NBVM else "group"
             if any(item.data.get("name") == data["name"] and item.data.get(parent) is data.get(parent)
-                   for item in items):
+                   for item in self.inventory.get_all_items(object_type)):
                 raise ValueError(f"NetBox {object_type.name} name collision for AWS resource '{identity}'")
             item = self.inventory.add_object(object_type, data=data, source=self)
         self.reconcile_tags(item, data["tags"])
@@ -390,7 +377,8 @@ class AWSHandler(SourceBase):
             "name": self.resource_name(name, identity, 100), "group": group,
             "type": {"name": f"AWS {service.upper() if service != 'lambda' else 'Lambda'}"},
             "custom_fields": {"aws_service": service, "aws_resource_id": identity,
-                              "aws_metadata": metadata or {"account": account, "region": region}},
+                              "aws_metadata": metadata or {"account": account, "region": region},
+                              **self.aws_tag_custom_fields(tags)},
             "tags": self.service_tags(tags or {}),
         }
         if Version(self.inventory.netbox_api_version) >= Version("4.2"):
@@ -406,6 +394,7 @@ class AWSHandler(SourceBase):
             "custom_fields": {
                 "aws_account_id": account, "aws_region": region, "aws_service": service,
                 "aws_resource_id": identity, "aws_metadata": metadata,
+                **self.aws_tag_custom_fields(tags),
             },
             "tags": [f"AWS:logical-{service}", *self.service_tags(tags)],
             **attributes,
@@ -455,6 +444,8 @@ class AWSHandler(SourceBase):
                         "aws_service": "s3", "aws_resource_id": bucket_id,
                         "aws_metadata": {**{key: value for key, value in bucket.items() if key != "Tags"},
                                          "usage_status": "unknown", "usage_bytes": None},
+                        **self.aws_tag_custom_fields(
+                            {tag["Key"]: tag["Value"] for tag in bucket["Tags"]}),
                     },
                     "tags": self.service_tags({tag["Key"]: tag["Value"] for tag in bucket["Tags"]}),
                 })
@@ -635,6 +626,21 @@ class AWSHandler(SourceBase):
                 "name": name, "label": label, "object_types": types, "type": "text",
                 "description": f"Reported by AWS ({self.name})",
             })
+        self.aws_tag_custom_field_names = {}
+        for tag_key, field_label in self.settings.tag_custom_field_mapping.items():
+            field = self.add_update_custom_field({
+                "name": field_label, "label": field_label,
+                "object_types": [NBVM.object_type, NBCluster.object_type, NBVirtualDisk.object_type],
+                "type": "text", "description": f"Mapped from AWS tag '{tag_key}' ({self.name})",
+            })
+            field_type = field.data.get("type")
+            if isinstance(field_type, dict):
+                field_type = field_type.get("value")
+            if field_type != "text":
+                raise ValueError(
+                    f"NetBox custom field '{field.data['name']}' mapped from AWS tag '{tag_key}' "
+                    f"must have type 'text', not '{field_type}'")
+            self.aws_tag_custom_field_names[tag_key] = field.data["name"]
         if any((self.settings.sync_s3, self.settings.sync_lambda, self.settings.sync_eks)):
             types = [NBVM.object_type, NBCluster.object_type, NBVirtualDisk.object_type]
             for name, field_type in (
@@ -747,6 +753,7 @@ class AWSHandler(SourceBase):
                 "aws_instance_type": instance["InstanceType"],
                 "aws_availability_zone": instance["Placement"]["AvailabilityZone"],
                 "aws_vpc_id": instance.get("VpcId", ""),
+                **self.aws_tag_custom_fields(tags),
             },
             "tags": [f"AWS:{key}={tags[key]}" for key in self.settings.tag_keys if key in tags],
         }
