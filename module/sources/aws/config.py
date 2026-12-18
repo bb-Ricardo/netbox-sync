@@ -81,7 +81,8 @@ class AWSConfig(ConfigBase):
             ConfigOption(
                 "tag_custom_field_mapping", str,
                 description="""Optional AWS tag key=NetBox custom field name mappings.
-                Mapped values are synchronized to text custom fields on imported AWS resources.""",
+                Mapped values are synchronized to text custom fields on imported AWS resources.
+                Non-text mappings are skipped with an error; existing values are preserved.""",
                 config_example="Environment=Environment, Built-with=Built with"),
             ConfigOption("tenant", str, description="Optional NetBox tenant for AWS VMs and IPs."),
             ConfigOption("dns_name_lookup", bool, default_value=False,
