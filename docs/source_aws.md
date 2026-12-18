@@ -217,7 +217,9 @@ label. For example, `Environment=Environment` copies an AWS tag value such as
 are normalized to slugs, so that field is stored under `environment`. Mapped
 fields are synchronized on EC2 VMs and on imported Lambda VMs, EKS clusters,
 and S3 bucket disks; a tag that disappears clears its mapped value. The mapping
-is independent of `tag_keys`, which controls NetBox tag creation. Quote the
+is independent of `tag_keys`, which controls NetBox tag creation. If an existing
+mapped field is not text, the mapping is skipped with an error, its existing
+values are left unchanged, and the rest of the sync continues. Quote the
 account ID in YAML so it remains a string.
 `python netbox-sync.py -g` generates the full configuration.
 
