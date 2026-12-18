@@ -1271,6 +1271,11 @@ class SourceBase:
 
         return True
 
+    @staticmethod
+    def format_custom_field_name(name):
+        return NetBoxObject.format_slug(
+            re.sub('-+', '-', name.replace("_", "-")).strip("-"), 100)[0:50].replace("-", "_")
+
     def add_update_custom_field(self, data) -> NBCustomField:
         """
         Adds/updates a NBCustomField object with data.
@@ -1288,8 +1293,7 @@ class SourceBase:
         """
 
         # enforce NetBox name constrains
-        data["name"] = NetBoxObject.format_slug(
-            re.sub('-+', '-', data.get("name").replace("_", "-")).strip("-"), 100)[0:50].replace("-", "_")
+        data["name"] = self.format_custom_field_name(data.get("name"))
 
         custom_field = self.inventory.get_by_data(NBCustomField, data={"name": data.get("name")})
 
