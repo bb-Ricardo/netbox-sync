@@ -184,6 +184,42 @@ def test_aws_tag_custom_field_mapping_and_stale_value_clearing(make_source, inve
     assert vm.data["custom_fields"]["built_with"] is None
 
 
+@pytest.mark.parametrize("field_type", ["select", {"value": "select", "label": "Selection"}])
+@pytest.mark.parametrize("has_tag", [True, False])
+@pytest.mark.parametrize("has_valid_mapping", [True, False])
+def test_incompatible_tag_custom_field_is_skipped(
+        make_source, inventory, caplog, field_type, has_tag, has_valid_mapping):
+    data = inventory_data()
+    data["instances"][0]["Tags"].append({"Key": "Built-with", "Value": "Terraform"})
+    mapping = "Environment=Environment"
+    if has_valid_mapping:
+        mapping += ", Built-with=Built with"
+    source = make_source(
+        "sync_private_ips = False\n"
+        f"tag_custom_field_mapping = {mapping}",
+        data=data)
+    source.apply()
+    vm, = inventory.get_all_items(NBVM)
+    field = inventory.get_by_data(NBCustomField, data={"name": "environment"})
+    field.data["type"] = field_type
+    field.data["object_types"] = [NBVM.object_type]
+    vm.data["custom_fields"]["environment"] = "existing"
+    data["instances"][0]["Tags"] = [
+        {"Key": "Name", "Value": "web"}, {"Key": "Built-with", "Value": "Ansible"},
+    ]
+    if has_tag:
+        data["instances"][0]["Tags"].append({"Key": "Environment", "Value": "new"})
+
+    source.apply()
+
+    assert vm.data["custom_fields"]["environment"] == "existing"
+    if has_valid_mapping:
+        assert vm.data["custom_fields"]["built_with"] == "Ansible"
+    assert field.data["object_types"] == [NBVM.object_type]
+    assert "skipping AWS tag 'Environment' mapping" in caplog.text
+    assert "expected type 'text', got 'select'" in caplog.text
+
+
 def test_overlapping_vpcs_have_distinct_ips(make_source, inventory, vpc_vrf):
     data = inventory_data()
     second = copy.deepcopy(data)
