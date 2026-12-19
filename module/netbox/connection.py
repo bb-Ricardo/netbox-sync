@@ -592,7 +592,7 @@ class NetBoxHandler:
         if netbox_objects_to_query is None:
             raise AttributeError(f"Attribute netbox_objects_to_query is: '{netbox_objects_to_query}'")
 
-        # try to read cached file witch stores the NetBox version the cache was build upon
+        # try to read cached file witch stores the NetBox version the cache was built upon
         cache_tainted = True
         cached_version_file_name = f"{self.cache_directory}{os.sep}cached_version"
         cached_version = None
@@ -607,7 +607,7 @@ class NetBoxHandler:
             cache_tainted = False
         else:
             if cached_version is not None:
-                log.info(f"Cache was build for NetBox version {cached_version} "
+                log.info(f"Cache was built for NetBox version {cached_version} "
                          f"which does not match discovered NetBox version {self.inventory.netbox_api_version}. "
                          f"Rebuilding cache.")
 
