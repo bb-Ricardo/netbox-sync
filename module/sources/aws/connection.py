@@ -7,1200 +7,894 @@
 #  For a copy, see file LICENSE.txt included in this
 #  repository or visit: <https://opensource.org/licenses/MIT>.
 
-import json
-import os
-import re
-import pickle
-import pprint
-from datetime import datetime
-from http.client import HTTPConnection
+from datetime import datetime, timezone
+from hashlib import sha256
+from ipaddress import ip_address, ip_interface, ip_network
+from itertools import product
 
-import urllib3
-import requests
-from packaging import version
+from packaging.version import Version
 
-from module.common.logging import get_logger, DEBUG3
-from module.common.misc import grab, do_error_exit, plural
-from module.netbox import *
+from module.common.logging import get_logger
+from module.common.misc import do_error_exit
+from module.common.support import normalize_mac_address
+from module.netbox import (
+    NBCustomField, NBCluster, NBClusterGroup, NBClusterType, NBIPAddress,
+    NBMACAddress, NBSite, NBTag, NBTenant, NBVirtualDisk, NBVM, NBVMInterface, NBVRF,
+)
 from module.netbox.inventory import NetBoxInventory
-from module.netbox.config import NetBoxConfig
-from module import __version__
+from module.netbox.connection import NetBoxHandler
+from module.sources.aws.client import AWSClient, AWSDiscoveryError
+from module.sources.aws.config import AWSConfig
+from module.sources.common.source_base import SourceBase
 
 log = get_logger()
 
-# test for necessary requests exception class
-try:
-    from requests.exceptions import JSONDecodeError as RequestsJSONDecodeError
-except ImportError:
-    log.error(f"Discovered outdated 'requests' version '{requests.__version__}'. Update of virtual environment needed.")
-    exit(1)
 
-
-class NetBoxHandler:
+def json_safe(value):
     """
-    This class handles all connections to NetBox
+    boto3 returns timestamps (EKS createdAt, modifiedAt, ...) as datetime objects. A NetBox
+    JSON field only takes plain JSON, so store them as ISO 8601 strings in UTC; the local
+    timezone of the host running the sync must not change the stored value.
     """
+    if isinstance(value, dict):
+        return {key: json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(item) for item in value]
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            value = value.astimezone(timezone.utc)
+        return value.isoformat()
+    return value
 
-    # minimum API version necessary
-    minimum_api_version = "2.9"
 
-    # This tag gets added to all objects create/updated/inherited by this program
-    primary_tag = primary_tag_name
+class AWSHandler(SourceBase):
+    source_type = "aws"
+    dependent_netbox_objects = [
+        NBTag, NBCustomField, NBTenant, NBSite, NBClusterGroup, NBClusterType,
+        NBCluster, NBVM, NBVMInterface, NBMACAddress, NBIPAddress, NBVRF, NBVirtualDisk,
+    ]
 
-    # all objects which have a primary tag but not present in any source anymore will get this tag assigned
-    orphaned_tag = f"{primary_tag}: Orphaned"
-
-    # cache directory path
-    cache_directory = None
-
-    # this is only used to speed up testing, NEVER SET TO True IN PRODUCTION
-    testing_cache = False
-
-    # keep track of already resolved dependencies
-    resolved_dependencies = set()
-
-    def __init__(self):
-
-        self.settings = NetBoxConfig().parse()
+    def __init__(self, name=None):
+        if not name:
+            raise ValueError(f"Invalid source name '{name}'.")
+        self.name = name
         self.inventory = NetBoxInventory()
-
-        # flood the console
-        if log.level == DEBUG3:
-            log.warning("Log level is set to DEBUG3, Request logs will only be printed to console")
-
-            HTTPConnection.debuglevel = 1
-
-        proto = "https"
-        if bool(self.settings.disable_tls) is True:
-            proto = "http"
-
-        # disable TLS insecure warnings if user explicitly switched off validation
-        if bool(self.settings.validate_tls_certs) is False:
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
-        port = ""
-        if self.settings.port is not None:
-            port = f":{self.settings.port}"
-
-        self.url = f"{proto}://{self.settings.host_fqdn}{port}/api/"
-
-        self.session = self.create_session()
-        self.setup_branch_header()
-
-        # check for minimum version
-        api_version = self.get_api_version()
-        if api_version == "None":
-            do_error_exit("Unable to determine NetBox version, "
-                          "HTTP header 'API-Version' missing.")
-
-        if version.parse(api_version) < version.parse(self.minimum_api_version):
-            do_error_exit(f"NetBox API version '{api_version}' not supported. "
-                          f"Minimum API version: {self.minimum_api_version}")
-
-        self.inventory.netbox_api_version = api_version
-
-        self.setup_caching()
-
-    def setup_caching(self):
-        """
-        Validate if all requirements are met to cache NetBox data.
-        If a condition fails, caching is switched off.
-        """
-
-        if self.settings.use_caching is False:
+        config = AWSConfig()
+        config.source_name = name
+        self.settings = config.parse()
+        self.aws_tag_custom_field_names = {}
+        self.set_source_tag()
+        self.init_successful = False
+        if not self.settings.enabled:
+            log.info(f"Source '{name}' is disabled. Skipping.")
             return
+        try:
+            self.client = AWSClient(profile=self.settings.profile)
+        except AWSDiscoveryError as exc:
+            self.abort(exc)
+        self.init_successful = True
 
-        cache_folder_name = self.settings.cache_directory_location
+    def abort(self, error):
+        message = f"AWS source '{self.name}': {error}. No NetBox writes or pruning will be performed."
+        log.error(message)
+        do_error_exit(message)
 
-        base_dir = os.sep.join(__file__.split(os.sep)[0:-3])
-        if cache_folder_name[0] != os.sep:
-            cache_folder_name = f"{base_dir}{os.sep}{cache_folder_name}"
+    def apply(self):
+        try:
+            if self.settings.sync_s3 and Version(self.inventory.netbox_api_version) < Version("3.7"):
+                raise ValueError("S3 bucket inventory requires NetBox 3.7 or newer")
+            services = tuple(service for service in ("s3", "lambda", "eks")
+                             if getattr(self.settings, f"sync_{service}"))
+            options = {"services": services} if services else {}
+            if self.settings.organization:
+                snapshots = self.client.discover_organization(
+                    self.settings.regions, self.settings.organization_role_name,
+                    expected_account=self.settings.account_id,
+                    discovery_region=self.settings.discovery_region,
+                    include_management=self.settings.organization_include_management,
+                    external_id=self.settings.organization_external_id,
+                    account_ids=self.settings.organization_account_ids, **options)
+                account_names = getattr(self.client, "account_names", {})
+            else:
+                account, snapshot = self.client.discover(
+                    self.settings.regions, self.settings.account_id, self.settings.discovery_region, **options)
+                snapshots = {account: snapshot} if account is not None else {}
+                account_names = {}
+            if self.settings.organization and self.settings.sync_private_ips:
+                self.resolve_shared_networks(snapshots)
+                self.defer_inaccessible_network_instances(snapshots)
+            vrfs = {}
+            for account, snapshot in snapshots.items():
+                self.validate_services(account, snapshot)
+                self.validate_snapshot(account, snapshot, vrfs)
+            self.retain_disabled_services()
+            if getattr(self.client, "access_denied", []):
+                self.retain_inaccessible_objects()
+            account_labels = {
+                account: account_names.get(account) or self.settings.account_name or account
+                for account in snapshots
+            }
+            label_counts = {}
+            for label in account_labels.values():
+                key = label.casefold()
+                label_counts[key] = label_counts.get(key, 0) + 1
+            for account, label in account_labels.items():
+                if label_counts[label.casefold()] > 1:
+                    account_labels[account] = f"{label} ({account})"
+            for account, snapshot in snapshots.items():
+                self.sync_snapshot(account, snapshot, account_name=account_labels[account])
+            self.reconcile_access_tags()
+        except (AWSDiscoveryError, ValueError, KeyError) as exc:
+            self.abort(exc)
 
-        self.cache_directory = os.path.realpath(cache_folder_name)
+    def validate_services(self, account, snapshot):
+        for region, data in snapshot.items():
+            inaccessible = data.get("InaccessibleServices", [])
+            for enabled, key in (
+                (self.settings.sync_s3 and "s3" not in inaccessible, "Buckets"),
+                (self.settings.sync_lambda and "lambda" not in inaccessible, "Functions"),
+                (self.settings.sync_eks and "eks" not in inaccessible, "EKSClusters"),
+            ):
+                if enabled and not isinstance(data.get(key), list):
+                    raise ValueError(f"Missing AWS {key} discovery (account '{account}', region '{region}')")
+                if enabled:
+                    identity_key = {"Buckets": "Name", "Functions": "FunctionArn", "EKSClusters": "arn"}[key]
+                    identities = [resource[identity_key] for resource in data[key]]
+                    if len(set(identities)) != len(identities):
+                        raise ValueError(f"Duplicate AWS {key} discovery (account '{account}', region '{region}')")
+            for bucket in data["Buckets"] if self.settings.sync_s3 and "s3" not in inaccessible else []:
+                if bucket["Region"] != region or not bucket["Name"] or len(bucket["Name"]) > 63:
+                    raise ValueError(f"Invalid S3 bucket '{bucket['Name']}' for region '{region}'")
+                self.service_tags({tag["Key"]: tag["Value"] for tag in bucket["Tags"]})
+                if "Versioning" not in bucket or "Encryption" not in bucket:
+                    raise ValueError(f"Incomplete S3 bucket metadata for '{bucket['Name']}'")
+            for function in data["Functions"] if self.settings.sync_lambda and "lambda" not in inaccessible else []:
+                self.validate_arn(function["FunctionArn"], "lambda", account, region)
+                if function["State"] not in ("Pending", "Active", "Inactive", "Failed"):
+                    raise ValueError(f"Unknown Lambda state '{function['State']}' for '{function['FunctionArn']}'")
+                if not function["FunctionName"] or not isinstance(function["MemorySize"], int):
+                    raise ValueError(f"Incomplete Lambda configuration for '{function['FunctionArn']}'")
+                self.service_tags(function["Tags"])
+            if self.settings.sync_eks and "eks" not in inaccessible:
+                clusters = {cluster["name"]: cluster for cluster in data["EKSClusters"]}
+                if len(clusters) != len(data["EKSClusters"]):
+                    raise ValueError(f"Duplicate EKS cluster discovery in account '{account}', region '{region}'")
+                asg_clusters = {}
+                for cluster in data["EKSClusters"]:
+                    self.validate_arn(cluster["arn"], "eks", account, region)
+                    for field in ("status", "version", "resourcesVpcConfig", "nodegroups", "fargateProfiles"):
+                        if field not in cluster:
+                            raise ValueError(f"Incomplete EKS {field} for '{cluster['arn']}'")
+                    self.service_tags(cluster.get("tags", {}))
+                    for group in cluster["nodegroups"]:
+                        for asg in group.get("resources", {}).get("autoScalingGroups", []):
+                            name = asg["name"]
+                            if name in asg_clusters and asg_clusters[name] != cluster["name"]:
+                                raise ValueError(f"EKS Auto Scaling group '{name}' belongs to multiple clusters")
+                            asg_clusters[name] = cluster["name"]
+                data["EKSWorkers"] = {}
+                for instance in data["instances"]:
+                    tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+                    names = {tags[key] for key in (
+                        "aws:eks:cluster-name", "eks:cluster-name", "eksctl.cluster.k8s.io/v1alpha1/cluster-name",
+                    ) if tags.get(key)}
+                    asg_cluster = asg_clusters.get(tags.get("aws:autoscaling:groupName"))
+                    if asg_cluster:
+                        names.add(asg_cluster)
+                    if len(names) > 1:
+                        raise ValueError(f"Conflicting EKS cluster membership for instance '{instance['InstanceId']}'")
+                    if names:
+                        name = next(iter(names))
+                        if name in clusters:
+                            data["EKSWorkers"][instance["InstanceId"]] = name
+                        else:
+                            log.warning(
+                                f"AWS instance '{instance['InstanceId']}' references undiscovered EKS cluster "
+                                f"'{name}' (account '{account}', region '{region}'); retaining EC2 placement.")
 
-        # check if directory is a file
-        if os.path.isfile(self.cache_directory):
-            log.warning(f"The cache directory ({self.cache_directory}) seems to be file.")
-            self.settings.use_caching = False
+    def validate_arn(self, arn, service, account, region):
+        parts = arn.split(":", 5)
+        if len(parts) != 6 or parts[0] != "arn" or parts[2:5] != [service, region, account] or not parts[5]:
+            raise ValueError(f"Invalid {service} resource ARN '{arn}' for account '{account}', region '{region}'")
 
-        # check if directory exists
-        if not os.path.exists(self.cache_directory):
-            # try to create directory
-            try:
-                os.makedirs(self.cache_directory, 0o700)
-            except OSError:
-                log.warning(f"Unable to create cache directory: {self.cache_directory}")
-                self.settings.use_caching = False
-            except Exception as e:
-                log.warning(f"Unknown exception while creating cache directory {self.cache_directory}: {e}")
-                self.settings.use_caching = False
+    def service_tags(self, tags):
+        result = [f"AWS:{key}={tags[key]}" for key in self.settings.tag_keys if key in tags]
+        if any(len(tag) > 100 for tag in result):
+            raise ValueError("AWS service tag exceeds the NetBox tag name limit (100 characters)")
+        return result
 
-        # check if directory is writable
-        if not os.access(self.cache_directory, os.X_OK | os.W_OK):
-            log.warning(f"Error writing to cache directory: {self.cache_directory}")
-            self.settings.use_caching = False
-
-        if self.settings.use_caching is False:
-            log.warning("NetBox caching DISABLED")
-        else:
-            log.debug(f"Successfully configured cache directory: {self.cache_directory}")
-
-    def create_session(self) -> requests.Session:
-        """
-        Create a new NetBox session using api_token
-
-        Returns
-        -------
-        requests.Session: session handler of new NetBox session
-        """
-
-        # the config value is the bare token; a scheme typed in front of it
-        # ("Bearer nbt_...", "Token abc...") must not be sent twice
-        token = re.sub(r"^\s*(?:bearer|token)\s+", "", str(self.settings.api_token), flags=re.IGNORECASE).strip()
-        # NetBox 4.5+ API tokens (nbt_<key>.<token>) use the Bearer scheme
-        keyword = "Bearer" if token.startswith("nbt_") else "Token"
-        header = {
-            "Authorization": f"{keyword} {token}",
-            "User-Agent": f"netbox-sync/{__version__}",
-            "Content-Type": "application/json"
+    def aws_tag_custom_fields(self, tags):
+        if tags is None:
+            return {}
+        return {
+            self.aws_tag_custom_field_names[tag_key]: tags.get(tag_key)
+            for tag_key in self.settings.tag_custom_field_mapping
         }
 
-        session = requests.Session()
-        session.headers.update(header)
+    def reconcile_tags(self, item, tags):
+        # Tag lookup can reuse an existing name with different capitalization.
+        desired_tags = {self.inventory.get_by_data(NBTag, data={"name": name}) for name in tags}
+        managed_prefixes = tuple(f"AWS:{key}=".casefold() for key in self.settings.tag_keys)
+        for tag in item.data.get("tags", []):
+            if tag.get_display_name().casefold().startswith(managed_prefixes) and tag not in desired_tags:
+                item.remove_tags(tag)
 
-        # adds proxy to the session
-        if self.settings.proxy is not None:
-            session.proxies.update({
-                "http": self.settings.proxy,
-                "https": self.settings.proxy
+    def retain_disabled_services(self):
+        for object_type in (NBVM, NBVirtualDisk, NBCluster):
+            for item in self.inventory.get_all_items(object_type):
+                service = (item.data.get("custom_fields") or {}).get("aws_service")
+                if service in ("s3", "lambda", "eks") and not getattr(self.settings, f"sync_{service}") and \
+                        (item.source is self or self.source_tag in item.get_tags()):
+                    item.set_source(self)
+
+    def access_scope(self, item):
+        fields = item.data.get("custom_fields") or {}
+        metadata = fields.get("aws_metadata") or {}
+        identity = fields.get("aws_resource_id") or ""
+        service = "ec2" if fields.get("aws_instance_id") else fields.get("aws_service")
+        account = fields.get("aws_account_id") or metadata.get("account")
+        region = fields.get("aws_region") or metadata.get("region")
+        resource = None
+        if identity.startswith("arn:"):
+            parts = identity.split(":", 5)
+            if len(parts) == 6:
+                service, region, account, resource = parts[2:]
+                if service == "lambda":
+                    resource = identity
+                elif service == "eks":
+                    resource = resource.removeprefix("cluster/")
+        elif identity.startswith("s3/"):
+            parts = identity.split("/")
+            account = parts[1]
+            if isinstance(item, NBVirtualDisk):
+                resource = parts[2]
+            else:
+                region = parts[2]
+        for parent_key in ("virtual_machine", "cluster"):
+            parent = item.data.get(parent_key)
+            if parent is not None:
+                parent_account, parent_region, parent_service, _ = self.access_scope(parent)
+                account = account or parent_account
+                region = region or parent_region
+                service = service or parent_service
+                break
+        if isinstance(item, (NBIPAddress, NBMACAddress)):
+            parent = item.get_device_vm()
+            if parent is not None:
+                account, region, service, _ = self.access_scope(parent)
+        if account is None:
+            group = item if isinstance(item, NBClusterGroup) else item.data.get("group")
+            name = group.data.get("name", "") if group is not None else ""
+            if name.startswith("AWS "):
+                label = name[4:]
+                account = next((key for key, value in getattr(self.client, "account_names", {}).items()
+                                if label in (value, f"{value} ({key})")), None)
+                if account is None and label.isdigit():
+                    account = label
+        if region is None:
+            site = item.data.get("scope_id") or item.data.get("site")
+            name = site.data.get("name", "") if isinstance(site, NBSite) else ""
+            if name.startswith("AWS "):
+                region = name[4:]
+        return account, region, service or "ec2", resource
+
+    def reconcile_access_tags(self):
+        checks = getattr(self.client, "access_checks", [])
+        if not checks:
+            return
+        prefix = "Sync:AccessDenied:"
+        scopes = {}
+        for check in checks:
+            outcomes = scopes.setdefault(
+                (check.account, check.region, check.service, check.resource), (set(), set()))
+            outcomes[0 if check.denied else 1].add(check.operation)
+        for object_type in self.dependent_netbox_objects:
+            for item in self.inventory.get_all_items(object_type):
+                if object_type in (NBTag, NBCustomField, NBTenant) or "tags" not in item.data_model or not (
+                        item.source is self or self.source_tag in item.get_tags()):
+                    continue
+                account, region, service, resource = self.access_scope(item)
+                denied, succeeded = set(), set()
+                for key in product(
+                        (None, account), (None, region), ("organizations", "sts", "account", service),
+                        (None, resource)):
+                    if key in scopes:
+                        failures, successes = scopes[key]
+                        denied.update(failures)
+                        succeeded.update(successes)
+                for operation in denied:
+                    item.add_tags(f"{prefix}{operation}")
+                for tag in item.get_tags():
+                    if tag.startswith(prefix) and tag[len(prefix):] in succeeded - denied:
+                        item.remove_tags(tag)
+
+    def retain_source_objects(self):
+        # Source-wide retention also protects children and cross-account shared-network dependencies.
+        for object_type in self.dependent_netbox_objects:
+            for item in self.inventory.get_all_items(object_type):
+                if self.source_tag in item.get_tags():
+                    item.set_source(self)
+
+    def retain_inaccessible_objects(self):
+        self.retain_source_objects()
+        log.warning(
+            f"AWS source '{self.name}': authorization-denied discovery is incomplete. "
+            "Retaining all previously managed source objects this run; accessible resources will still be updated.")
+
+    def defer_inaccessible_network_instances(self, snapshots):
+        if not any(service in ("ec2", "account", "sts", "organizations")
+                   for _, _, service in getattr(self.client, "access_denied", [])):
+            return
+        for account, snapshot in snapshots.items():
+            for region, data in snapshot.items():
+                retained = []
+                for instance in data["instances"]:
+                    missing_network = False
+                    for reference in instance.get("NetworkInterfaces", []):
+                        eni = data["NetworkInterfaces"].get(reference["NetworkInterfaceId"])
+                        if eni is not None and (eni["VpcId"] not in data["Vpcs"] or
+                                                eni["SubnetId"] not in data["Subnets"]):
+                            missing_network = True
+                    if missing_network:
+                        log.warning(
+                            f"AWS instance '{instance['InstanceId']}' (account '{account}', region '{region}') "
+                            "has missing network dependencies during authorization-denied discovery. "
+                            "Deferring its update and retaining existing objects.")
+                    else:
+                        retained.append(instance)
+                data["instances"] = retained
+
+    def resource_name(self, name, identity, limit):
+        if len(name) <= limit:
+            return name
+        suffix = sha256(identity.encode("utf-8")).hexdigest()[:12]
+        return f"{name[:limit - 13]}-{suffix}"
+
+    def service_object(self, object_type, identity, data):
+        fields = data["custom_fields"]
+        fields["aws_metadata"] = json_safe(fields["aws_metadata"])
+        matches = [item for item in self.inventory.get_all_items(object_type)
+                   if (item.data.get("custom_fields") or {}).get("aws_resource_id") == identity]
+        if len(matches) > 1:
+            raise ValueError(f"Multiple NetBox {object_type.name} objects match AWS resource '{identity}'")
+        if matches:
+            item = matches[0]
+            if item.source is not self and self.source_tag not in item.get_tags():
+                raise ValueError(f"AWS resource '{identity}' belongs to another source")
+            item.update(data=data, source=self)
+        else:
+            parent = "virtual_machine" if object_type is NBVirtualDisk else "cluster" if object_type is NBVM else "group"
+            if any(item.data.get("name") == data["name"] and item.data.get(parent) is data.get(parent)
+                   for item in self.inventory.get_all_items(object_type)):
+                raise ValueError(f"NetBox {object_type.name} name collision for AWS resource '{identity}'")
+            item = self.inventory.add_object(object_type, data=data, source=self)
+        self.reconcile_tags(item, data["tags"])
+        return item
+
+    def service_cluster(self, account, region, site, group, service, identity, name,
+                        metadata=None, tags=None):
+        data = {
+            "name": self.resource_name(name, identity, 100), "group": group,
+            "type": {"name": f"AWS {service.upper() if service != 'lambda' else 'Lambda'}"},
+            "custom_fields": {"aws_service": service, "aws_resource_id": identity,
+                              "aws_metadata": metadata or {"account": account, "region": region},
+                              **self.aws_tag_custom_fields(tags)},
+            "tags": self.service_tags(tags or {}),
+        }
+        if Version(self.inventory.netbox_api_version) >= Version("4.2"):
+            data.update(scope_type="dcim.site", scope_id=site)
+        else:
+            data["site"] = site
+        return self.service_object(NBCluster, identity, data)
+
+    def logical_vm(self, account, region, site, cluster, service, identity, name, metadata, tags, **attributes):
+        data = {
+            "name": self.resource_name(name, identity, 64), "cluster": cluster, "status": "active",
+            "comments": f"Logical AWS {service} inventory object; not an EC2 instance.",
+            "custom_fields": {
+                "aws_account_id": account, "aws_region": region, "aws_service": service,
+                "aws_resource_id": identity, "aws_metadata": metadata,
+                **self.aws_tag_custom_fields(tags),
+            },
+            "tags": [f"AWS:logical-{service}", *self.service_tags(tags)],
+            **attributes,
+        }
+        if Version(self.inventory.netbox_api_version) >= Version("3.3"):
+            data["site"] = site
+        if self.settings.tenant:
+            data["tenant"] = {"name": self.settings.tenant}
+        return self.service_object(NBVM, identity, data)
+
+    def sync_lambda(self, account, region, site, cluster, function):
+        status = {"Pending": "planned", "Active": "active", "Inactive": "offline", "Failed": "failed"}
+        self.logical_vm(
+            account, region, site, cluster, "lambda", function["FunctionArn"],
+            f"Lambda {function['FunctionName']}",
+            {key: value for key, value in function.items() if key != "Tags"},
+            function["Tags"], memory=function["MemorySize"], status=status[function["State"]])
+
+    def sync_s3(self, account, region, site, group, buckets):
+        if not buckets:
+            return
+        identity = f"s3/{account}/{region}"
+        try:
+            cluster = self.service_cluster(
+                account, region, site, group, "s3", identity, f"S3 {account}/{region}")
+        except ValueError as exc:
+            self.retain_source_objects()
+            log.warning(f"Skipping S3 buckets (account '{account}', region '{region}'): {exc}")
+            return
+        try:
+            holder = self.logical_vm(
+                account, region, site, cluster, "s3", identity, f"S3 inventory {account}/{region}",
+                {"kind": "bucket-inventory-holder", "usage_status": "unknown"}, {})
+        except ValueError as exc:
+            self.retain_source_objects()
+            log.warning(f"Skipping S3 buckets (account '{account}', region '{region}'): {exc}")
+            return
+        for bucket in buckets:
+            bucket_id = f"s3/{account}/{bucket['Name']}"
+            try:
+                self.service_object(NBVirtualDisk, bucket_id, {
+                    "name": bucket["Name"], "virtual_machine": holder,
+                    # NetBox requires size; zero is explicitly unknown, never a usage measurement.
+                    "size": 0,
+                    "description": "AWS S3 bucket; usage unknown (size 0 is a placeholder, not measured).",
+                    "custom_fields": {
+                        "aws_service": "s3", "aws_resource_id": bucket_id,
+                        "aws_metadata": {**{key: value for key, value in bucket.items() if key != "Tags"},
+                                         "usage_status": "unknown", "usage_bytes": None},
+                        **self.aws_tag_custom_fields(
+                            {tag["Key"]: tag["Value"] for tag in bucket["Tags"]}),
+                    },
+                    "tags": self.service_tags({tag["Key"]: tag["Value"] for tag in bucket["Tags"]}),
+                })
+            except ValueError as exc:
+                log.warning(f"Skipping S3 bucket '{bucket['Name']}' "
+                            f"(account '{account}', region '{region}'): {exc}")
+
+    def resolve_shared_networks(self, snapshots):
+        networks = {}
+        for account, snapshot in snapshots.items():
+            for region, data in snapshot.items():
+                for kind in ("Vpcs", "Subnets"):
+                    for resource_id, resource in data[kind].items():
+                        owner = resource.get("OwnerId", account)
+                        key = (kind, region, resource_id)
+                        owners = networks.setdefault(key, {})
+                        if resource.get("OwnerId") and any(
+                                item.get("OwnerId") and previous_owner != owner
+                                for previous_owner, item in owners.items()):
+                            raise ValueError(
+                                f"Conflicting AWS {kind} ownership for '{resource_id}' "
+                                f"(region '{region}'): {', '.join(sorted(set(owners) | {owner}))}")
+                        if owner in owners:
+                            previous = owners[owner]
+                            fields = ("VpcId", "CidrBlock")
+                            if any(previous.get(field) != resource.get(field) for field in fields) or \
+                                    set(self.ipv6_networks(previous)) != set(self.ipv6_networks(resource)):
+                                raise ValueError(
+                                    f"Conflicting AWS {kind} discovery for '{resource_id}' "
+                                    f"(owner '{owner}', region '{region}')")
+                        owners[owner] = resource
+        for account, snapshot in snapshots.items():
+            for region, data in snapshot.items():
+                data["VpcOwners"] = {}
+                for instance in data["instances"]:
+                    for reference in instance.get("NetworkInterfaces", []):
+                        eni = data["NetworkInterfaces"].get(reference["NetworkInterfaceId"])
+                        if eni is None:
+                            continue
+                        vpc_id, subnet_id = eni["VpcId"], eni["SubnetId"]
+                        vpcs = networks.get(("Vpcs", region, vpc_id), {})
+                        local_vpc = data["Vpcs"].get(vpc_id)
+                        owner = local_vpc.get("OwnerId", account) if local_vpc is not None else None
+                        if owner is None and len(vpcs) == 1:
+                            owner = next(iter(vpcs))
+                        if owner is None and vpcs:
+                            raise ValueError(
+                                f"Ambiguous AWS VPC ownership for '{vpc_id}' "
+                                f"(account '{account}', region '{region}', "
+                                f"ENI '{eni['NetworkInterfaceId']}'): {', '.join(sorted(vpcs))}")
+                        if owner is None:
+                            continue
+                        data["VpcOwners"][vpc_id] = owner
+                        data["Vpcs"][vpc_id] = dict(vpcs[owner], OwnerId=owner)
+                        subnets = networks.get(("Subnets", region, subnet_id), {})
+                        if subnets and owner not in subnets:
+                            raise ValueError(
+                                f"Conflicting AWS subnet ownership for '{subnet_id}' "
+                                f"(account '{account}', region '{region}', "
+                                f"ENI '{eni['NetworkInterfaceId']}', VPC owner '{owner}'): "
+                                f"{', '.join(sorted(subnets))}")
+                        if owner in subnets:
+                            data["Subnets"][subnet_id] = dict(subnets[owner], OwnerId=owner)
+
+    def vrf_name(self, account, region, vpc):
+        return self.settings.vpc_vrf_relation.get(
+            f"{account}/{region}/{vpc}", self.settings.vpc_vrf_relation.get(
+                f"{region}/{vpc}", f"AWS {account}/{region}/{vpc}"))
+
+    def get_vrf(self, account, region, vpc):
+        account_region_vpc = f"{account}/{region}/{vpc}"
+        region_vpc = f"{region}/{vpc}"
+        has_mapping = account_region_vpc in self.settings.vpc_vrf_relation or \
+            region_vpc in self.settings.vpc_vrf_relation
+        name = self.vrf_name(account, region, vpc)
+        vrf = self.inventory.get_by_data(NBVRF, data={"name": name})
+        if vrf is None:
+            if has_mapping:
+                raise ValueError(f"Create mapped NetBox VRF '{name}' for VPC '{vpc}' before importing its IPs")
+            vrf = self.inventory.add_object(NBVRF, data={"name": name}, source=self)
+        return vrf
+
+    def ipv6_networks(self, resource):
+        return [
+            ip_network(entry["Ipv6CidrBlock"])
+            for entry in resource.get("Ipv6CidrBlockAssociationSet", [])
+            if entry.get("Ipv6CidrBlockState", {}).get("State") == "associated"
+        ]
+
+    def addresses(self, eni, subnet):
+        networks = [ip_network(subnet["CidrBlock"]), *self.ipv6_networks(subnet)]
+        addresses = [
+            (entry["PrivateIpAddress"], entry.get("Primary", False))
+            for entry in eni.get("PrivateIpAddresses", [])
+        ]
+        addresses.extend(
+            (entry["Ipv6Address"], entry.get("IsPrimaryIpv6", False))
+            for entry in eni.get("Ipv6Addresses", [])
+        )
+        result = []
+        for value, primary in addresses:
+            address = ip_address(value)
+            network = next((net for net in networks
+                            if net.version == address.version and address in net), None)
+            if network is None:
+                raise ValueError(f"ENI '{eni['NetworkInterfaceId']}' IP '{value}' has no matching AWS subnet")
+            value = f"{address}/{network.prefixlen}"
+            if self.settings.permitted_subnets.permitted(value, interface_name=eni["NetworkInterfaceId"]):
+                result.append((value, primary))
+        return result
+
+    def validate_snapshot(self, account, snapshot, vrfs=None):
+        if vrfs is None:
+            vrfs = {}
+        for region, data in snapshot.items():
+            for instance in data["instances"]:
+                spec = data["InstanceTypes"].get(instance["InstanceType"])
+                if spec is None:
+                    raise ValueError(f"Missing AWS instance type '{instance['InstanceType']}'")
+                if "DefaultVCpus" not in spec["VCpuInfo"] or "SizeInMiB" not in spec["MemoryInfo"]:
+                    raise ValueError(f"Incomplete AWS specifications for '{instance['InstanceType']}'")
+                for tag in instance.get("Tags", []):
+                    if tag["Key"] in self.settings.tag_keys and len(f"AWS:{tag['Key']}={tag['Value']}") > 100:
+                        raise ValueError(f"AWS tag '{tag['Key']}' exceeds the NetBox tag name limit (100 characters)")
+                for attachment in instance.get("BlockDeviceMappings", []):
+                    volume_id = attachment.get("Ebs", {}).get("VolumeId")
+                    if volume_id and volume_id not in data["Volumes"]:
+                        raise ValueError(f"Missing attached EBS volume '{volume_id}'")
+                for reference in instance.get("NetworkInterfaces", []):
+                    eni = data["NetworkInterfaces"].get(reference["NetworkInterfaceId"])
+                    if eni is None:
+                        raise ValueError(f"Missing attached ENI '{reference['NetworkInterfaceId']}'")
+                    if eni.get("Attachment", {}).get("InstanceId") != instance["InstanceId"]:
+                        raise ValueError(f"ENI '{eni['NetworkInterfaceId']}' changed attachment during discovery")
+                    if not eni.get("MacAddress"):
+                        raise ValueError(f"ENI '{eni['NetworkInterfaceId']}' has no MAC address")
+                    if not self.settings.sync_private_ips:
+                        continue
+                    vpc, subnet = eni["VpcId"], data["Subnets"].get(eni["SubnetId"])
+                    network_errors = []
+                    if vpc not in data["Vpcs"]:
+                        network_errors.append(f"VPC '{vpc}' was not returned by DescribeVpcs")
+                    if subnet is None:
+                        network_errors.append(
+                            f"subnet '{eni['SubnetId']}' was not returned by DescribeSubnets")
+                    elif subnet["VpcId"] != vpc:
+                        network_errors.append(
+                            f"subnet '{eni['SubnetId']}' belongs to VPC '{subnet['VpcId']}', "
+                            f"not ENI VPC '{vpc}'")
+                    if network_errors:
+                        raise ValueError(
+                            f"Incomplete VPC/subnet discovery for ENI '{eni['NetworkInterfaceId']}' "
+                            f"(account '{account}', region '{region}', instance '{instance['InstanceId']}', "
+                            f"VPC '{vpc}', subnet '{eni['SubnetId']}'): {'; '.join(network_errors)}")
+                    if self.addresses(eni, subnet):
+                        owner = data.get("VpcOwners", {}).get(vpc, account)
+                        vrf = self.get_vrf(owner, region, vpc)
+                        identity = (owner, region, vpc)
+                        if vrf in vrfs and vrfs[vrf] != identity:
+                            raise ValueError(f"VRF '{vrf.data['name']}' is mapped to more than one AWS VPC")
+                        vrfs[vrf] = identity
+
+    def custom_fields(self):
+        fields = (
+            ("aws_account_id", "AWS account ID", [NBVM.object_type]),
+            ("aws_region", "AWS region", [NBVM.object_type]),
+            ("aws_instance_id", "AWS instance ID", [NBVM.object_type]),
+            ("aws_name", "AWS Name tag", [NBVM.object_type]),
+            ("aws_instance_type", "AWS instance type", [NBVM.object_type]),
+            ("aws_availability_zone", "AWS Availability Zone", [NBVM.object_type]),
+            ("aws_vpc_id", "AWS VPC ID", [NBVM.object_type, NBVMInterface.object_type]),
+            ("aws_eni_id", "AWS ENI ID", [NBVMInterface.object_type]),
+            ("aws_subnet_id", "AWS subnet ID", [NBVMInterface.object_type]),
+            ("aws_public_ipv4", "AWS public IPv4", [NBVMInterface.object_type]),
+        )
+        for name, label, types in fields:
+            self.add_update_custom_field({
+                "name": name, "label": label, "object_types": types, "type": "text",
+                "description": f"Reported by AWS ({self.name})",
             })
-
-        # adds client cert to session
-        if self.settings.client_cert is not None:
-            if self.settings.client_cert_key is not None:
-                session.cert = (self.settings.client_cert, self.settings.client_cert_key)
-            else:
-                session.cert = self.settings.client_cert
-
-        log.debug("Created new requests Session for NetBox.")
-
-        return session
-
-    def setup_branch_header(self):
-        """
-        NetBox Branching support: validate the configured branch and send its schema ID
-        as 'X-NetBox-Branch' header with every NetBox API request. Branch selection is
-        stateless, hence the header is required on every single request.
-
-        The branch can be selected by schema ID, branch name or branch ID. Every selector
-        is looked up via the branching plugin API on the main schema before the header is
-        set: the branch must exist and its status must be 'ready', otherwise the program
-        exits with an error. The schema ID is validated as well, because without the
-        plugin NetBox silently ignores the header (writes would target the main schema)
-        and an unknown or not ready branch would otherwise only fail on the first request.
-        """
-
-        branch_schema_id = self.settings.branch_schema_id
-        branch_name = self.settings.branch_name
-        branch_id = self.settings.branch_id
-
-        # env variables are not stripped by the config parser, ini values are
-        if branch_schema_id is not None:
-            branch_schema_id = branch_schema_id.strip()
-        if branch_name is not None:
-            branch_name = branch_name.strip()
-
-        if branch_schema_id is None and branch_name is None and branch_id is None:
-            return
-
-        branch_data = self.resolve_branch(branch_schema_id, branch_name, branch_id)
-        schema_id = grab(branch_data, "schema_id")
-
-        self.session.headers.update({"X-NetBox-Branch": schema_id})
-
-        log.info(f"NetBox Branching enabled: sending header 'X-NetBox-Branch' "
-                 f"with branch schema ID '{schema_id}' on every request")
-
-        # cached data of the main schema must not be mixed with branch data
-        if self.settings.use_caching is True:
-            log.warning("NetBox caching is disabled because a NetBox Branching branch is used. "
-                        "Cached data of the main schema must not be mixed with branch data.")
-            self.settings.use_caching = False
-
-    def resolve_branch(self, branch_schema_id, branch_name, branch_id):
-        """
-        Look up the configured branch via the NetBox Branching plugin API and verify
-        that it exists and is ready to be used.
-
-        The lookup happens on the main schema, i.e. before any branch header is set.
-        The branches list endpoint ignores a '?schema_id=' filter, so a configured
-        schema ID is matched client side against the full (paginated) branch list.
-
-        Parameters
-        ----------
-        branch_schema_id: str, None
-            schema ID of the branch to use
-        branch_name: str, None
-            name of the branch to use
-        branch_id: int, None
-            NetBox ID of the branch to use
-
-        Returns
-        -------
-        dict: branch data as returned by the plugin API (contains at least
-              'name', 'schema_id' and 'status')
-        """
-
-        branches_url = f"{self.url}plugins/branching/branches/"
-
-        if branch_name is not None:
-            selector = f"branch_name '{branch_name}'"
-            result = self._get_branching_api(branches_url, params={"name": branch_name})
-            branches = grab(result, "results", fallback=[]) or []
-            if len(branches) == 0:
-                do_error_exit(f"No NetBox branch found for {selector}.")
-            if len(branches) > 1:
-                log.warning(f"Multiple NetBox branches with name '{branch_name}' exist. Using the first one.")
-            branch_data = branches[0]
-        elif branch_id is not None:
-            selector = f"branch_id '{branch_id}'"
-            branch_data = self._get_branching_api(f"{branches_url}{branch_id}/")
-        else:
-            selector = f"branch_schema_id '{branch_schema_id}'"
-            result = self._get_branching_api(branches_url)
-            branches = grab(result, "results", fallback=[]) or []
-            branch_data = None
-            for branch in branches:
-                if grab(branch, "schema_id") == branch_schema_id:
-                    branch_data = branch
-                    break
-            if branch_data is None:
-                do_error_exit(f"No NetBox branch found for {selector}.")
-
-        schema_id = grab(branch_data, "schema_id")
-        if schema_id is None:
-            do_error_exit(f"Branch data for {selector} contains no 'schema_id': {branch_data}")
-
-        # the plugin returns status as choice object ({"value": "ready", ...})
-        status = grab(branch_data, "status.value", fallback=grab(branch_data, "status"))
-        if status != "ready":
-            do_error_exit(f"NetBox branch for {selector} is not ready (status: '{status}'). "
-                          f"Only branches with status 'ready' can be used for syncing.")
-
-        log.info(f"Resolved NetBox branch '{grab(branch_data, 'name', fallback=selector)}' "
-                 f"with status '{status}' to schema ID '{schema_id}'")
-
-        return branch_data
-
-    def _get_branching_api(self, request_url, params=None):
-        """
-        Query the NetBox Branching plugin API (without any branch header set, i.e. on
-        the main schema) and return the parsed JSON response. Paginated list responses
-        are followed completely.
-
-        Parameters
-        ----------
-        request_url: str
-            URL of the plugin API endpoint
-        params: dict, None
-            URL parameters for the request
-
-        Returns
-        -------
-        dict: parsed JSON response
-        """
-
-        if params is None:
-            params = dict()
-        if self.settings.default_netbox_result_limit is not None:
-            params.setdefault("limit", self.settings.default_netbox_result_limit)
-
-        try:
-            response = self.session.get(request_url,
-                                        params=params,
-                                        timeout=self.settings.timeout,
-                                        verify=self.settings.validate_tls_certs)
-        except Exception as e:
-            do_error_exit(f"NetBox connection while querying the branching plugin via '{request_url}': {e}")
-
-        if response.status_code == 404:
-            do_error_exit(f"Unable to query the NetBox branching plugin: '{request_url}' returned 404. "
-                          f"Is the netbox-branching plugin installed and enabled in NetBox?")
-
-        if response.status_code == 403:
-            do_error_exit(f"Unable to query the NetBox branching plugin: '{request_url}' returned 403. "
-                          f"The API token needs permission to read branching branches.")
-
-        if response.status_code != 200:
-            do_error_exit(f"Querying the NetBox branching plugin via '{request_url}' failed: "
-                          f"HTTP {response.status_code} {response.reason}: {response.text}")
-
-        # noinspection PyBroadException
-        try:
-            result = response.json()
-        except Exception as e:
-            do_error_exit(f"Unable to parse branching plugin data returned by '{request_url}': {e}")
-
-        # list endpoints are paginated, follow all 'next' links
-        while isinstance(result, dict) and grab(result, "next") is not None:
-            next_url = grab(result, "next")
-            try:
-                response = self.session.get(next_url,
-                                            timeout=self.settings.timeout,
-                                            verify=self.settings.validate_tls_certs)
-            except Exception as e:
-                do_error_exit(f"NetBox connection while getting branch list page '{next_url}': {e}")
-            if response.status_code != 200:
-                do_error_exit(f"Getting branch list page '{next_url}' failed: "
-                              f"HTTP {response.status_code} {response.reason}: {response.text}")
-            # noinspection PyBroadException
-            try:
-                page = response.json()
-            except Exception as e:
-                do_error_exit(f"Unable to parse branching plugin data returned by '{next_url}': {e}")
-            results = grab(result, "results")
-            if isinstance(results, list):
-                results.extend(grab(page, "results", fallback=[]) or [])
-            # continue with the 'next' link of the page just fetched
-            result["next"] = grab(page, "next")
-
-        return result
-
-    def finish(self):
-
-        # closing NetBox connection
-        try:
-            self.session.close()
-        except Exception as e:
-            log.error(f"unable to close NetBox connection: {e}")
-
-    def get_api_version(self):
-        """
-        Perform a basic GET request to extract NetBox API version from header
-
-        Returns
-        -------
-        str: NetBox API version
-        """
-        response = None
-        result = None
-
-        try:
-            response = self.session.get(
-                f"{self.url}status",
-                timeout=self.settings.timeout,
-                verify=self.settings.validate_tls_certs)
-        except Exception as e:
-            do_error_exit(f"NetBox connection: {e}")
-
-        # noinspection PyBroadException
-        try:
-            result = grab(response.json(), "netbox-version").split("-")[0]
-        except Exception:
-            pass
-
-        if not isinstance(result, str):
-            result = str(response.headers.get("API-Version"))
-
-        try:
-            version.parse(result)
-        except Exception as e:
-            do_error_exit(f"Unable to parse NetBox version '{result}': {e}")
-
-        log.info(f"Successfully connected to NetBox '{self.settings.host_fqdn}'")
-        log.debug(f"Detected NetBox API version: {result}")
-
-        return result
-
-    def request(self, object_class, req_type="GET", data=None, params=None, nb_id=None):
-        """
-        Perform a NetBox request for a certain object.
-
-        Parameters
-        ----------
-        object_class: NetBoxObject subclass
-            class definition of the desired NetBox object
-        req_type: str
-            GET, PATCH, PUT, DELETE
-        data: dict
-            data which shall be sent to NetBox
-        params: dict
-            dictionary of URL params which should be passed to NetBox
-        nb_id: int
-            ID of the NetBox object which will be appended to the requested NetBox URL
-
-        Returns
-        -------
-        dict, bool, None: of returned NetBox data. If object was requested to be deleted, and it was
-                            successful then True will be returned. None if request failed or was empty
-        """
-
-        result = None
-
-        request_url = f"{self.url}{object_class.api_path}/"
-
-        # append NetBox ID
-        if nb_id is not None:
-            request_url += f"{nb_id}/"
-
-        if params is not None and not isinstance(params, dict):
-            log.debug(f"Params passed to NetBox request need to be a dict, got: {params}")
-            params = dict()
-
-        if req_type == "GET":
-
-            if params is None:
-                params = dict()
-
-            if "limit" not in params.keys():
-                params["limit"] = self.settings.default_netbox_result_limit
-
-            # rows tied on a non-unique default ordering have no stable position across pages,
-            # so a walk can repeat one and skip another; the primary key makes the sort total
-            if nb_id is None and "ordering" not in params:
-                params["ordering"] = "id"
-
-            # always exclude config context
-            params["exclude"] = "config_context"
-
-        # prepare request
-        this_request = self.session.prepare_request(
-                            requests.Request(req_type, request_url, params=params, json=data)
-                       )
-
-        # issue request
-        response = self.single_request(this_request)
-
-        try:
-            result = response.json()
-        except (json.decoder.JSONDecodeError, RequestsJSONDecodeError):
-            pass
-
-        if response.status_code == 200:
-
-            # retrieve paginated results
-            if this_request.method == "GET" and result is not None:
-                while response.json().get("next") is not None:
-                    this_request.url = response.json().get("next")
-                    log.debug2("NetBox results are paginated. Getting next page")
-
-                    response = self.single_request(this_request)
-                    result["results"].extend(response.json().get("results"))
-
-        elif response.status_code in [201, 204]:
-
-            action = "created" if response.status_code == 201 else "deleted"
-
-            if req_type == "DELETE":
-                object_name = self.inventory.get_by_id(object_class, nb_id)
-                if object_name is not None:
-                    object_name = object_name.get_display_name()
-            else:
-                object_name = result.get(object_class.primary_key)
-
-            log.info(f"NetBox successfully {action} {object_class.name} object '{object_name}'.")
-
-            if response.status_code == 204:
-                result = True
-
-        # token issues
-        elif response.status_code == 403:
-
-            do_error_exit("NetBox returned: %s: %s" % (response.reason, grab(result, "detail")))
-
-        # we screw up something else
-        elif 400 <= response.status_code < 500:
-
-            log.error(f"NetBox returned: {this_request.method} {this_request.path_url} {response.reason}")
-            log.error(f"NetBox returned body: {result}")
-            result = None
-
-        elif response.status_code >= 500:
-
-            do_error_exit(f"NetBox returned: {response.status_code} {response.reason}")
-
-        return result
-
-    def single_request(self, this_request):
-        """
-        Actually perform the request and retry x times if request times out.
-        Program will exit if all retries failed!
-
-        Parameters
-        ----------
-        this_request: requests.session.prepare_request
-            object of the prepared request
-
-        Returns
-        -------
-        requests.Response: response for this request
-        """
-
-        response = None
-
-        if log.level == DEBUG3:
-            pprint.pprint(vars(this_request))
-
-        for _ in range(self.settings.max_retry_attempts):
-
-            log_message = f"Sending {this_request.method} to '{this_request.url}'"
-
-            if this_request.body is not None:
-                log_message += f" with data '{this_request.body}'."
-
-                log.debug2(log_message)
-
-            try:
-                response = self.session.send(this_request,
-                                             timeout=self.settings.timeout,
-                                             verify=self.settings.validate_tls_certs)
-
-            except (ConnectionError, requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout):
-                log.warning(f"Request failed, trying again: {log_message}")
-                continue
-            else:
-                break
-        else:
-            do_error_exit(f"Giving up after {self.settings.max_retry_attempts} retries.")
-
-        log.debug2("Received HTTP Status %s.", response.status_code)
-
-        # print debugging information
-        if log.level == DEBUG3:
-            log.debug("Response Body:")
-            try:
-                pprint.pprint(response.json())
-            except (json.decoder.JSONDecodeError, RequestsJSONDecodeError) as e:
-                log.error(e)
-
-        return response
-
-    def query_current_data(self, netbox_objects_to_query=None):
-        """
-        Request all current NetBox objects. Use caching whenever possible.
-        Objects must provide "last_updated" attribute to support caching for this object type.
-        Otherwise, it's not possible to query only changed objects since last run. If attribute is
-        not present all objects will be requested (looking at you *Interfaces)
-
-        Parameters
-        ----------
-        netbox_objects_to_query: list of NetBoxObject subclasses
-            NetBox items to query
-
-        """
-
-        if netbox_objects_to_query is None:
-            raise AttributeError(f"Attribute netbox_objects_to_query is: '{netbox_objects_to_query}'")
-
-        # try to read cached file witch stores the NetBox version the cache was build upon
-        cache_tainted = True
-        cached_version_file_name = f"{self.cache_directory}{os.sep}cached_version"
-        cached_version = None
-        # noinspection PyBroadException
-        try:
-            with open(cached_version_file_name) as file:
-                cached_version = version.parse(file.read())
-        except Exception:
-            pass
-
-        if cached_version is not None and cached_version == version.parse(self.inventory.netbox_api_version):
-            cache_tainted = False
-        else:
-            if cached_version is not None:
-                log.info(f"Cache was build for NetBox version {cached_version} "
-                         f"which does not match discovered NetBox version {self.inventory.netbox_api_version}. "
-                         f"Rebuilding cache.")
-
-        # Custom field definitions are needed to validate cached object field names.
-        if NBCustomField in netbox_objects_to_query:
-            netbox_objects_to_query = [NBCustomField] + [
-                cls for cls in netbox_objects_to_query if cls is not NBCustomField
-            ]
-
-        # query all dependencies
-        for nb_object_class in netbox_objects_to_query:
-
-            if nb_object_class not in NetBoxObject.__subclasses__():
-                raise AttributeError(f"Class '{nb_object_class.__name__}' must be a "
-                                     f"subclass of '{NetBoxObject.__name__}'")
-
-            # if objects are multiple times requested but already retrieved
-            if nb_object_class in self.resolved_dependencies:
-                continue
-
-            # make sure to query only available object types
-            if version.parse(self.inventory.netbox_api_version) < version.parse(nb_object_class.min_netbox_version):
-                continue
-
-            # initialize cache variables
-            cached_nb_data = list()
-            cache_file = f"{self.cache_directory}{os.sep}{nb_object_class.__name__}.cache"
-            cache_this_class = False
-            latest_update = None
-
-            # check if cache file is accessible
-            if self.settings.use_caching is True:
-                cache_this_class = True
-
-                if os.path.exists(cache_file) and not os.access(cache_file, os.R_OK):
-                    log.warning(f"Got no permission to read existing cache file: {cache_file}")
-                    cache_this_class = False
-
-                if os.path.exists(cache_file) and not os.access(cache_file, os.W_OK):
-                    log.warning(f"Got no permission to write to existing cache file: {cache_file}")
-                    cache_this_class = False
-
-            # read data from cache file
-            if cache_this_class is True and cache_tainted is False:
-                # noinspection PyBroadException
-                try:
-                    cached_nb_data = pickle.load(open(cache_file, "rb"))
-                except Exception:
-                    pass
-
-                if cached_nb_data is None:
-                    cached_nb_data = list()
-
-                # get date of latest update in cache file
-                if len(cached_nb_data) > 0:
-                    latest_update_list = \
-                        [x.get("last_updated") for x in cached_nb_data if x.get("last_updated") is not None]
-
-                    if len(latest_update_list) > 0:
-                        latest_update = sorted(latest_update_list)[-1]
-
-                        log.debug(f"Successfully read cached data with {len(cached_nb_data)} '{nb_object_class.name}%s'"
-                                  f", last updated '{latest_update}'" % plural(len(cached_nb_data)))
-
-                    elif self.testing_cache is False:
-                        cache_this_class = False
-
-            if latest_update is not None and NBCustomField in self.resolved_dependencies:
-                field_names = {
-                    field.data.get("name")
-                    for field in self.inventory.get_all_items(NBCustomField)
-                    if nb_object_class.object_type in (
-                        field.data.get("object_types") or field.data.get("content_types") or []
-                    )
-                    and isinstance(field.data.get("name"), str)
-                }
-                folded_names = {name.casefold() for name in field_names}
-                if any(
-                    name not in field_names and name.casefold() in folded_names
-                    for obj in cached_nb_data
-                    for name in (obj.get("custom_fields") or {})
-                ):
-                    log.info(f"Cached '{nb_object_class.name}' custom field names differ in case from "
-                             "NetBox definitions. Requesting all of them.")
-                    latest_update = None
-
-            if self.testing_cache is True and len(cached_nb_data) > 0:
-                self.inventory.load_from_netbox(nb_object_class, cached_nb_data)
-
-                # mark this object class as retrieved
-                self.resolved_dependencies.add(nb_object_class)
-
-                continue
-
-            full_nb_data = None
-            brief_nb_data = None
-            updated_nb_data = None
-
-            # no cache data found
-            if latest_update is None:
-
-                # get all objects of this class
-                log.debug(f"Requesting all {nb_object_class.name}s from NetBox")
-                full_nb_data = self.request(nb_object_class)
-
-                if full_nb_data.get("results") is None:
-                    log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
-                    do_error_exit("Reading data from NetBox failed.")
-
-            else:
-
-                # request a brief list of existing objects
-                log.debug(f"Requesting a brief list of {nb_object_class.name}s from NetBox")
-                brief_params = {"brief": 1, "limit": 500}
-                if version.parse(self.inventory.netbox_api_version) >= version.parse("4.0"):
-                    brief_params["fields"] = "id,last_updated"
-                brief_nb_data = self.request(nb_object_class, params=brief_params)
-                log.debug("NetBox returned %d results." % len(brief_nb_data.get("results", list())))
-
-                log.debug(f"Requesting the last updates since {latest_update} of {nb_object_class.name}s from NetBox")
-                updated_nb_data = self.request(nb_object_class, params={"last_updated__gte": latest_update})
-                log.debug("NetBox returned %d results." % len(updated_nb_data.get("results", list())))
-
-                if brief_nb_data.get("results") is None or updated_nb_data.get("results") is None:
-                    log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
-                    do_error_exit("Reading data from NetBox failed.")
-
-                # An object which didn't change since the cache was written is in the cache with the same
-                # last_updated. If it isn't, the database is not the one the cache was built from (restored
-                # from an older backup, or another NetBox) and no cached object can be trusted.
-                cached_last_updated = {x.get("id"): x.get("last_updated") for x in cached_nb_data}
-                changed_ids = {x.get("id") for x in updated_nb_data.get("results")}
-                for brief_object in brief_nb_data.get("results"):
-                    object_id = brief_object.get("id")
-                    if object_id in changed_ids:
-                        continue
-                    if object_id not in cached_last_updated or brief_object.get("last_updated") not in \
-                            [None, cached_last_updated.get(object_id)]:
-                        log.info(f"Cached '{nb_object_class.name}' objects don't match NetBox, the database may "
-                                 f"have been restored. Requesting all of them")
-                        full_nb_data = self.request(nb_object_class)
-                        if full_nb_data.get("results") is None:
-                            log.error(f"Result data from NetBox for object {nb_object_class.__name__} missing!")
-                            do_error_exit("Reading data from NetBox failed.")
-                        break
-
-            # read a full set from NetBox
-            nb_objects = list()
-            if isinstance(full_nb_data, dict):
-                nb_objects = full_nb_data.get("results")
-
-            elif self.testing_cache is True:
-                nb_objects = cached_nb_data
-
-            # read the delta from NetBox and
-            else:
-
-                currently_existing_ids = [x.get("id") for x in brief_nb_data.get("results")]
-                changed_ids = [x.get("id") for x in updated_nb_data.get("results")]
-
-                for this_object in cached_nb_data:
-
-                    if this_object.get("id") in currently_existing_ids and this_object.get("id") not in changed_ids:
-                        nb_objects.append(this_object)
-
-                nb_objects.extend(updated_nb_data.get("results"))
-
-            if self.settings.use_caching is True:
-                try:
-                    pickle.dump(nb_objects, open(cache_file, "wb"))
-                    if cache_this_class is True:
-                        log.debug("Successfully cached %d objects." % (len(nb_objects)))
-                except Exception as e:
-                    log.warning(f"Failed to write NetBox data to cache file: {e}")
-
-            log.debug(f"Processing %s returned {nb_object_class.name}%s" % (len(nb_objects), plural(len(nb_objects))))
-
-            self.inventory.load_from_netbox(nb_object_class, nb_objects)
-
-            # mark this object class as retrieved
-            self.resolved_dependencies.add(nb_object_class)
-
-        # noinspection PyBroadException
-        try:
-            with open(cached_version_file_name, "w") as file:
-                file.write(self.inventory.netbox_api_version)
-        except Exception:
-            pass
-
-    def initialize_basic_data(self):
-        """
-        Adds the two basic tags to keep track of objects and see which
-        objects are no longer exists in source to automatically remove them
-        """
-
-        log.debug("Checking/Adding NetBox Sync dependencies")
-
-        prune_text = f"Pruning is enabled and Objects will be automatically " \
-                     f"removed after {self.settings.prune_delay_in_days} days"
-
-        if self.settings.prune_enabled is False:
-            prune_text = f"Objects would be automatically removed after {self.settings.prune_delay_in_days} days " \
-                         f"but pruning is currently disabled."
-
-        orphaned_tag_object = self.inventory.add_update_object(NBTag, data={"name": self.orphaned_tag})
-
-        if orphaned_tag_object is not None:
-            orphaned_tag_data = {
-                "name": self.orphaned_tag,
-                "description": "A source which has previously provided this object no "
-                               f"longer states it exists. {prune_text}"
+        self.aws_tag_custom_field_names = {}
+        for tag_key, field_label in self.settings.tag_custom_field_mapping.items():
+            field = self.add_update_custom_field({
+                "name": field_label, "label": field_label,
+                "object_types": [NBVM.object_type, NBCluster.object_type, NBVirtualDisk.object_type],
+                "type": "text", "description": f"Mapped from AWS tag '{tag_key}' ({self.name})",
+            })
+            field_type = field.data.get("type")
+            if isinstance(field_type, dict):
+                field_type = field_type.get("value")
+            if field_type != "text":
+                raise ValueError(
+                    f"NetBox custom field '{field.data['name']}' mapped from AWS tag '{tag_key}' "
+                    f"must have type 'text', not '{field_type}'")
+            self.aws_tag_custom_field_names[tag_key] = field.data["name"]
+        if any((self.settings.sync_s3, self.settings.sync_lambda, self.settings.sync_eks)):
+            types = [NBVM.object_type, NBCluster.object_type, NBVirtualDisk.object_type]
+            for name, field_type in (
+                ("aws_service", "text"), ("aws_resource_id", "text"),
+                ("aws_metadata", "json"),
+            ):
+                field = self.add_update_custom_field({
+                    "name": name, "label": name.replace("_", " ").upper(),
+                    "object_types": types, "type": field_type,
+                    "description": f"Reported by AWS ({self.name})",
+                })
+                existing_type = field.data.get("type")
+                if isinstance(existing_type, dict):
+                    existing_type = existing_type.get("value")
+                if existing_type != field_type:
+                    raise ValueError(
+                        f"NetBox custom field '{name}' must have type '{field_type}', not '{existing_type}'")
+
+    def sync_snapshot(self, account, snapshot, account_name=None):
+        self.custom_fields()
+        account_name = account_name or account
+        group = self.inventory.add_update_object(
+            NBClusterGroup, data={"name": f"AWS {account_name}"}, source=self)
+        api_version = Version(self.inventory.netbox_api_version)
+        for region, data in snapshot.items():
+            site = self.inventory.add_update_object(
+                NBSite, data={"name": f"AWS {region}"}, source=self)
+            cluster_data = {
+                "name": f"AWS {account_name}/{region}", "group": group,
+                "type": {"name": "AWS EC2"},
             }
-            if orphaned_tag_object.is_new is True:
-                orphaned_tag_data["color"] = "607d8a"
-
-            orphaned_tag_object.update(data=orphaned_tag_data)
-
-        self.inventory.add_update_object(NBTag, data={
-            "name": self.primary_tag,
-            "description": "Created and used by NetBox Sync Script to keep track of created items. "
-                           "DO NOT change this tag, otherwise syncing can't keep track of deleted objects."
-        })
-
-    def update_object(self, nb_object_sub_class, unset=False, last_run=False):
-        """
-        Iterate over all objects of a certain NetBoxObject subclass and add/update them.
-        But first update objects which this object class depends on.
-        If some dependencies are unresolvable then these will be removed from the request
-        and re added later to the object to try update object in a third run.
-
-        Parameters
-        ----------
-        nb_object_sub_class: NetBoxObject subclass
-            NetBox objects to update
-        unset: bool
-            True if only unset items should be deleted
-        last_run: bool
-            True if this will be the last update run. Needed to assign primary_ip4/6 properly
-
-        """
-
-        # make sure to query only available object types
-        if version.parse(self.inventory.netbox_api_version) < version.parse(nb_object_sub_class.min_netbox_version):
-            return
-
-        for this_object in self.inventory.get_all_items(nb_object_sub_class):
-
-            # unset data if requested
-            if unset is True:
-
-                # all sources are parsed now, so it's known whether the hosts of a moving cluster follow it
-                if isinstance(this_object, NBCluster):
-                    this_object.keep_scope_if_hosts_stay()
-
-                if len(this_object.unset_items) == 0:
-                    continue
-
-                unset_data = dict()
-                for unset_item in this_object.unset_items:
-
-                    key_data_type = grab(this_object, f"data_model.{unset_item}")
-                    if key_data_type in NBObjectList.__subclasses__():
-                        unset_data[unset_item] = []
-                    else:
-                        unset_data[unset_item] = None
-
-                log.info("Updating NetBox '%s' object '%s' with data: %s" %
-                         (this_object.name, this_object.get_display_name(), unset_data))
-
-                returned_object_data = self.request(nb_object_sub_class, req_type="PATCH",
-                                                    data=unset_data, nb_id=this_object.nb_id)
-
-                if returned_object_data is None:
-                    log.error(f"Request Failed for {nb_object_sub_class.name}. Used data: {unset_data}")
-
-                continue
-
-            # resolve dependencies
-            for dependency in this_object.get_dependencies():
-                if dependency not in self.resolved_dependencies:
-                    log.debug2("Resolving dependency: %s" % dependency.name)
-                    self.update_object(dependency)
-
-            data_to_patch = dict()
-            unresolved_dependency_data = dict()
-
-            for key, value in this_object.data.items():
-                if key in this_object.updated_items:
-
-                    if key in this_object.deferred_items and last_run is False:
-                        unresolved_dependency_data[key] = value
-
-                    elif isinstance(value, (NetBoxObject, NBObjectList)):
-
-                        # resolve dependency issues in last run
-                        # primary IP always set in last run
-                        if value.get_nb_reference() is None or \
-                                (key.startswith("primary_ip") and last_run is False) or \
-                                (key.startswith("primary_mac_address") and last_run is False):
-                            unresolved_dependency_data[key] = value
-                        else:
-                            data_to_patch[key] = value.get_nb_reference()
-
-                    else:
-                        data_to_patch[key] = value
-
-            # special case for IP and MAC addresses
-            if isinstance(this_object, (NBIPAddress, NBMACAddress)):
-                # if object is new and has no id, then we need to remove assigned_object_type from data_to_patch
-                if "assigned_object_id" in unresolved_dependency_data.keys() and \
-                        "assigned_object_type" in data_to_patch.keys():
-                    del data_to_patch["assigned_object_type"]
-
-            issued_request = False
-            returned_object_data = None
-            if len(data_to_patch.keys()) > 0:
-
-                # default is a new object
-                nb_id = None
-                req_type = "POST"
-                action = "Creating new"
-
-                # if it's not a new object then update it
-                if this_object.is_new is False:
-                    nb_id = this_object.nb_id
-                    req_type = "PATCH"
-                    action = "Updating"
-
-                log.info("%s NetBox '%s' object '%s' with data: %s" %
-                         (action, this_object.name, this_object.get_display_name(), data_to_patch))
-
-                returned_object_data = self.request(nb_object_sub_class, req_type=req_type,
-                                                    data=data_to_patch, nb_id=nb_id)
-
-                issued_request = True
-
-            if returned_object_data is not None:
-
-                this_object.update(data=returned_object_data, read_from_netbox=True)
-
-                this_object.resolve_relations()
-
-            elif issued_request is True:
-                log.error(f"Request Failed for {nb_object_sub_class.name}. Used data: {data_to_patch}")
-
-            # add unresolved dependencies back to object
-            if len(unresolved_dependency_data.keys()) > 0:
-                log.debug2("Adding unresolved dependencies back to object: %s" %
-                           list(unresolved_dependency_data.keys()))
-                this_object.update(data=unresolved_dependency_data)
-
-            this_object.resolve_relations()
-
-            if last_run is True and getattr(this_object, "deleted", False) is True:
-                if self.settings.prune_enabled is True:
-                    self.request(nb_object_sub_class, req_type="DELETE", nb_id=this_object.nb_id)
-                else:
-                    log.info(f"{nb_object_sub_class.name} '{this_object.get_display_name()}' is gone from its "
-                             f"source but pruning is disabled. Keeping it in NetBox.")
-
-        # add class to resolved dependencies
-        self.resolved_dependencies.add(nb_object_sub_class)
-
-    def update_instance(self):
-        """
-        Add/Update all items in local inventory to NetBox in three runs.
-
-        1. update all objects with "unset_attributes"
-        2. regular run to add update objects
-        3. update all objects with unresolved dependencies in previous runs
-
-        At the end check if any unresolved dependencies are still left
-        """
-
-        log.info("Updating changed data in NetBox")
-
-        # update all items in NetBox but unset items first
-        log.debug("First run, unset attributes if necessary.")
-        self.resolved_dependencies = set()
-        for nb_object_sub_class in NetBoxObject.__subclasses__():
-            self.update_object(nb_object_sub_class, unset=True)
-
-        # update all items
-        log.debug("Second run, update all items")
-        self.resolved_dependencies = set()
-        for nb_object_sub_class in NetBoxObject.__subclasses__():
-            self.update_object(nb_object_sub_class)
-
-        # run again to updated objects with previous unresolved dependencies
-        log.debug("Third run, update all items with previous unresolved items")
-        self.resolved_dependencies = set()
-        for nb_object_sub_class in NetBoxObject.__subclasses__():
-            self.update_object(nb_object_sub_class, last_run=True)
-
-        # check that all updated items are resolved relations
-        for nb_object_sub_class in NetBoxObject.__subclasses__():
-            for this_object in self.inventory.get_all_items(nb_object_sub_class):
-                for key, value in this_object.data.items():
-                    if key in this_object.updated_items:
-
-                        if isinstance(value, (NetBoxObject, NBObjectList)) and value.get_nb_reference() is None:
-                            log.error(f"Unfortunately updated item {key} for object "
-                                      f"{this_object.get_display_name()} could not be fully resolved: {repr(value)}")
-
-    def prune_data(self):
-        """
-        Prune objects in NetBox if they are no longer present in any source.
-        First they will be marked as Orphaned and after X days they will be
-        deleted from NetBox.
-        """
-
-        if self.settings.prune_enabled is False:
-            log.debug("Pruning disabled. Skipping")
-            return
-
-        log.info("Pruning orphaned data in NetBox")
-
-        disabled_sources_tags = \
-            [x.source_tag for x in self.inventory.source_list if grab(x, "settings.enabled", fallback=False) is False]
-
-        # update all items in NetBox accordingly
-        today = datetime.now()
-        for nb_object_sub_class in reversed(NetBoxObject.__subclasses__()):
-
-            if getattr(nb_object_sub_class, "prune", False) is False:
-                continue
-
-            for this_object in self.inventory.get_all_items(nb_object_sub_class):
-
-                if this_object.source is not None:
-                    continue
-
-                this_object_tags = this_object.get_tags()
-
-                if self.orphaned_tag not in this_object_tags:
-                    continue
-
-                date_last_update = grab(this_object, "data.last_updated")
-
-                if date_last_update is None:
-                    continue
-
-                if bool(set(this_object_tags).intersection(disabled_sources_tags)) is True:
-                    log.debug2(f"Object '{this_object.get_display_name()}' was added "
-                               f"from a currently disabled source. Skipping pruning.")
-                    continue
-
-                # already deleted
-                if getattr(this_object, "deleted", False) is True:
-                    continue
-
-                # only need the date including seconds
-                date_last_update = date_last_update[0:19]
-
-                log.debug2(f"Object '{this_object.name}' '{this_object.get_display_name()}' is Orphaned. "
-                           f"Last time changed: {date_last_update}")
-
-                # check prune delay.
-                # noinspection PyBroadException
+            if api_version >= Version("4.2"):
+                cluster_data.update(scope_type="dcim.site", scope_id=site)
+            else:
+                cluster_data["site"] = site
+            cluster = self.inventory.add_update_object(NBCluster, data=cluster_data, source=self)
+            eks_clusters = {}
+            inaccessible = data.get("InaccessibleServices", [])
+            if self.settings.sync_eks and "eks" not in inaccessible:
+                for resource in data["EKSClusters"]:
+                    try:
+                        eks_cluster = self.service_cluster(
+                            account, region, site, group, "eks", resource["arn"],
+                            f"EKS {account}/{region}/{resource['name']}",
+                            metadata={key: value for key, value in resource.items() if key != "tags"},
+                            tags=resource.get("tags", {}))
+                        eks_clusters[resource["name"]] = eks_cluster
+                    except ValueError as exc:
+                        self.retain_source_objects()
+                        log.warning(f"Skipping EKS cluster '{resource['name']}' "
+                                    f"(account '{account}', region '{region}'): {exc}")
+            if self.settings.sync_lambda and "lambda" not in inaccessible:
                 try:
-                    last_updated = datetime.strptime(date_last_update, "%Y-%m-%dT%H:%M:%S")
-                except Exception:
+                    lambda_cluster = self.service_cluster(
+                        account, region, site, group, "lambda", f"lambda/{account}/{region}",
+                        f"Lambda {account}/{region}")
+                except ValueError as exc:
+                    self.retain_source_objects()
+                    log.warning(f"Skipping Lambda functions (account '{account}', region '{region}'): {exc}")
+                else:
+                    for function in data["Functions"]:
+                        try:
+                            self.sync_lambda(account, region, site, lambda_cluster, function)
+                        except ValueError as exc:
+                            self.retain_source_objects()
+                            log.warning(f"Skipping function '{function['FunctionName']}' "
+                                        f"(account '{account}', region '{region}'): {exc}")
+            if self.settings.sync_s3 and "s3" not in inaccessible:
+                self.sync_s3(account, region, site, group, data["Buckets"])
+            name_counts = {}
+            for instance in data["instances"]:
+                name = next((tag["Value"].strip() for tag in instance.get("Tags", [])
+                             if tag["Key"] == "Name" and tag["Value"].strip()), instance["InstanceId"])
+                key = name.casefold()
+                name_counts[key] = name_counts.get(key, 0) + 1
+            for instance in data["instances"]:
+                tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+                vm_name = tags.get("Name", "").strip() or instance["InstanceId"]
+                if name_counts[vm_name.casefold()] > 1:
+                    vm_name = f"{vm_name} ({instance['InstanceId']})"
+                eks_cluster_name = data.get("EKSWorkers", {}).get(instance["InstanceId"])
+                if eks_cluster_name is not None and eks_cluster_name not in eks_clusters and \
+                        self.settings.sync_eks and "eks" not in inaccessible:
+                    log.warning(f"Skipping instance '{instance['InstanceId']}' (account '{account}', "
+                                f"region '{region}'): its EKS cluster '{eks_cluster_name}' was not synced.")
                     continue
+                self.sync_instance(
+                    account, region, instance, data, site,
+                    eks_clusters.get(eks_cluster_name, cluster),
+                    api_version, vm_name=vm_name)
 
-                days_since_last_update = (today - last_updated).days
-
-                # the prune delay starts when the object is tagged orphaned. If NetBox refused the
-                # update which tagged it in this run, last_updated is the date of an older change
-                if getattr(this_object, "orphaned_in_this_run", False) is True:
-                    days_since_last_update = 0
-
-                # it seems we need to delete this object
-                if last_updated is not None and days_since_last_update >= self.settings.prune_delay_in_days:
-
-                    log.info(f"{nb_object_sub_class.name.capitalize()} '{this_object.get_display_name()}' is orphaned "
-                             f"for {days_since_last_update} days and will be deleted.")
-
-                    # delete device/VM interfaces first. interfaces have no last_updated attribute
-                    if isinstance(this_object, (NBVM, NBDevice)):
-
-                        log.info(f"Before the '{this_object.name}' can be deleted, all interfaces must be deleted.")
-
-                        for object_interface in self.inventory.get_all_interfaces(this_object):
-
-                            # already deleted
-                            if getattr(object_interface, "deleted", False) is True:
-                                continue
-
-                            log.info(f"Deleting interface '{object_interface.get_display_name()}'")
-
-                            ret = self.request(object_interface.__class__, req_type="DELETE",
-                                               nb_id=object_interface.nb_id)
-
-                            if ret is True:
-                                object_interface.deleted = True
-
-                    ret = self.request(nb_object_sub_class, req_type="DELETE", nb_id=this_object.nb_id)
-
-                    if ret is True:
-                        this_object.deleted = True
-
-        return
-
-    def just_delete_all_the_things(self):
-        """
-        Using a brute force approach. Try to delete everything which is tagged
-        with the primary tag (NetBox: Synced) 10 times.
-        This way we don't need to care about dependencies.
-        """
-
-        log.info("Querying necessary objects from NetBox. This might take a while.")
-        self.query_current_data(NetBoxObject.__subclasses__())
-        log.info("Finished querying necessary objects from NetBox")
-
-        self.inventory.resolve_relations()
-
-        log.warning(f"Starting purge now. All objects with the tag '{self.primary_tag}' will be deleted!!!")
-
-        for iteration in range(10):
-
-            log.debug("Iteration %d trying to deleted all the objects." % (iteration + 1))
-
-            found_objects_to_delete = False
-
-            for nb_object_sub_class in reversed(NetBoxObject.__subclasses__()):
-
-                if getattr(nb_object_sub_class, "prune", False) is False:
-                    continue
-
-                # tags need to be deleted at the end
-                if nb_object_sub_class == NBTag:
-                    continue
-
-                for this_object in self.inventory.get_all_items(nb_object_sub_class):
-
-                    # already deleted
-                    if getattr(this_object, "deleted", False) is True:
-                        continue
-
-                    found_objects_to_delete = True
-
-                    if self.primary_tag in this_object.get_tags():
-                        log.info(f"{nb_object_sub_class.name} '{this_object.get_display_name()}' will be deleted now")
-
-                        result = self.request(nb_object_sub_class, req_type="DELETE", nb_id=this_object.nb_id)
-
-                        if result is not None:
-                            this_object.deleted = True
-
-            if found_objects_to_delete is False:
-
-                # get tag objects
-                primary_tag = self.inventory.get_by_data(NBTag, data={"name": self.primary_tag})
-                orphaned_tag = self.inventory.get_by_data(NBTag, data={"name": self.orphaned_tag})
-
-                # try to delete them
-                log.info(f"{NBTag.name} '{primary_tag.get_display_name()}' will be deleted now")
-                self.request(NBTag, req_type="DELETE", nb_id=primary_tag.nb_id)
-
-                log.info(f"{NBTag.name} '{orphaned_tag.get_display_name()}' will be deleted now")
-                self.request(NBTag, req_type="DELETE", nb_id=orphaned_tag.nb_id)
-
-                log.info("Successfully deleted all objects which were synced and tagged by this program.")
-                break
+    def sync_instance(self, account, region, instance, data, site, cluster, api_version, vm_name=None):
+        instance_id = instance["InstanceId"]
+        if "eks" in data.get("InaccessibleServices", []):
+            existing = next((item for item in self.inventory.get_all_items(NBVM)
+                             if (item.data.get("custom_fields") or {}).get("aws_account_id") == account and
+                             (item.data.get("custom_fields") or {}).get("aws_instance_id") == instance_id), None)
+            if existing is not None and existing.data.get("cluster") is not None:
+                cluster = existing.data["cluster"]
+        tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+        spec = data["InstanceTypes"][instance["InstanceType"]]
+        vm_data = {
+            "name": vm_name or tags.get("Name", "").strip() or instance_id, "cluster": cluster,
+            "status": "active" if instance["State"]["Name"] == "running" else "offline",
+            "vcpus": spec["VCpuInfo"]["DefaultVCpus"],
+            "memory": spec["MemoryInfo"]["SizeInMiB"],
+            "custom_fields": {
+                "aws_account_id": account, "aws_region": region,
+                "aws_instance_id": instance_id, "aws_name": tags.get("Name", ""),
+                "aws_instance_type": instance["InstanceType"],
+                "aws_availability_zone": instance["Placement"]["AvailabilityZone"],
+                "aws_vpc_id": instance.get("VpcId", ""),
+                **self.aws_tag_custom_fields(tags),
+            },
+            "tags": [f"AWS:{key}={tags[key]}" for key in self.settings.tag_keys if key in tags],
+        }
+        cpu = instance.get("CpuOptions", {})
+        if cpu.get("CoreCount") is not None and cpu.get("ThreadsPerCore") is not None:
+            vm_data["vcpus"] = cpu["CoreCount"] * cpu["ThreadsPerCore"]
+        if api_version >= Version("3.3"):
+            vm_data["site"] = site
+        if api_version >= Version("4.1"):
+            vm_data["serial"] = instance_id
+        if self.settings.tenant:
+            vm_data["tenant"] = {"name": self.settings.tenant}
+        disks = [
+            data["Volumes"][entry["Ebs"]["VolumeId"]]
+            for entry in instance.get("BlockDeviceMappings", []) if "Ebs" in entry
+        ]
+        if api_version < Version("3.7"):
+            vm_data["disk"] = sum(volume["Size"] for volume in disks)
+        vm = next((item for item in self.inventory.get_all_items(NBVM)
+                   if (item.data.get("custom_fields") or {}).get("aws_account_id") == account and
+                   (item.data.get("custom_fields") or {}).get("aws_instance_id") == instance_id), None)
+        if vm is None:
+            vm = self.inventory.add_update_object(NBVM, data=vm_data, source=self)
         else:
+            vm.update(data=vm_data, source=self)
+        self.reconcile_tags(vm, vm_data["tags"])
+        if api_version >= Version("3.7"):
+            for volume in disks:
+                self.add_update_vm_child(NBVirtualDisk, vm, {
+                    "name": volume["VolumeId"], "virtual_machine": vm,
+                    "size": volume["Size"] * (1024 if api_version >= Version("4.1") else 1),
+                    "description": f"AWS EBS {volume['VolumeType']}",
+                })
+        for reference in instance.get("NetworkInterfaces", []):
+            eni = data["NetworkInterfaces"][reference["NetworkInterfaceId"]]
+            self.sync_interface(account, region, vm, eni, data, api_version)
 
-            log.warning("Unfortunately we were not able to delete all objects. Sorry")
+    def add_update_vm_child(self, object_type, vm, data):
+        # Display-name matching loses the VM's account/cluster when names repeat.
+        existing = next((item for item in self.inventory.get_all_items(object_type)
+                         if item.data.get("virtual_machine") is vm and
+                         item.data.get("name") == data["name"]), None)
+        if existing is None:
+            return self.inventory.add_object(object_type, data=data, source=self)
+        existing.update(data=data, source=self)
+        return existing
 
-        return
-
-    def delete_unused_tags(self):
-        """
-        deletes all tags with primary tag in description and the attribute 'tagged_items' returned 0
-        """
-
-        if self.settings.prune_enabled is False:
-            log.debug("Pruning disabled. Not deleting unused tags")
+    def sync_interface(self, account, region, vm, eni, data, api_version):
+        interface_data = {
+            "name": eni["NetworkInterfaceId"], "virtual_machine": vm, "enabled": True,
+            "description": eni.get("Description", ""),
+            "custom_fields": {
+                "aws_eni_id": eni["NetworkInterfaceId"], "aws_vpc_id": eni.get("VpcId", ""),
+                "aws_subnet_id": eni.get("SubnetId", ""),
+                "aws_public_ipv4": ", ".join(sorted({
+                    address["Association"]["PublicIp"]
+                    for address in eni.get("PrivateIpAddresses", [])
+                    if address.get("Association", {}).get("PublicIp")
+                })),
+            },
+        }
+        mac = normalize_mac_address(eni.get("MacAddress"))
+        if api_version < Version("4.2"):
+            interface_data["mac_address"] = mac
+        interface = self.add_update_vm_child(NBVMInterface, vm, interface_data)
+        if api_version >= Version("4.2") and mac is not None:
+            mac_object = next((item for item in self.inventory.get_all_items(NBMACAddress)
+                               if item.data.get("mac_address") == mac and
+                               item.data.get("assigned_object_id") in (None, interface)), None)
+            mac_data = {"mac_address": mac, "assigned_object_id": interface,
+                        "assigned_object_type": NBVMInterface}
+            if mac_object is None:
+                mac_object = self.inventory.add_object(NBMACAddress, data=mac_data, source=self)
+            else:
+                mac_object.update(data=mac_data, source=self)
+            for old in interface.get_mac_addresses():
+                if old is not mac_object:
+                    old.remove_interface_association()
+            interface.update(data={"primary_mac_address": mac_object}, source=self)
+        if not self.settings.sync_private_ips:
+            for address in interface.get_ip_addresses():
+                if self.source_tag in address.get_tags():
+                    address.set_source(self)
             return
-
-        self.query_current_data([NBTag])
-
-        for this_tag in self.inventory.get_all_items(NBTag):
-
-            tag_description = grab(this_tag, "data.description")
-            tag_tagged_items = grab(this_tag, "data.tagged_items")
-
-            if tag_description is None or not tag_description.startswith(self.primary_tag):
-                continue
-
-            if tag_tagged_items is None or tag_tagged_items != 0 or this_tag.used is True:
-                continue
-
-            log.info(f"Deleting unused tag '{this_tag.get_display_name()}'")
-            self.request(NBTag, req_type="DELETE", nb_id=this_tag.nb_id)
-
-# EOF
+        subnet = data["Subnets"][eni["SubnetId"]]
+        addresses = self.addresses(eni, subnet)
+        discovered = []
+        for address, primary in addresses:
+            owner = data.get("VpcOwners", {}).get(eni["VpcId"], account)
+            vrf = self.get_vrf(owner, region, eni["VpcId"])
+            parsed = ip_interface(address)
+            candidates = [
+                item for item in self.inventory.get_all_items(NBIPAddress)
+                if ip_interface(item.data["address"]).ip == parsed.ip and item.data.get("vrf") is vrf
+            ]
+            if len(candidates) > 1:
+                raise ValueError(f"Multiple NetBox IPs match '{address}' in VRF '{vrf.data['name']}'")
+            existing = candidates[0] if candidates else None
+            if existing is not None and existing.data.get("assigned_object_id") is not None and \
+                    existing.get_interface() is not interface:
+                owner = existing.get_device_vm()
+                owner_tags = owner.get_tags() if owner is not None else []
+                same_source = owner is not None and (
+                    owner.source is self or self.source_tag in owner_tags)
+                managed_owner = same_source or NetBoxHandler.primary_tag in owner_tags
+                managed_orphan = NetBoxHandler.primary_tag in owner_tags and \
+                    NetBoxHandler.orphaned_tag in owner_tags
+                owner_status = owner.data.get("status") if owner is not None else None
+                if isinstance(owner_status, dict):
+                    owner_status = owner_status.get("value")
+                if managed_owner and owner_status == "active" and vm.data["status"] == "offline":
+                    log.error(
+                        f"AWS source '{self.name}': IP '{address}' in VRF '{vrf.data['name']}' "
+                        f"is assigned to active owner '{owner.get_display_name()}'. "
+                        f"Skipping reassignment to offline ENI '{eni['NetworkInterfaceId']}'.")
+                    continue
+                offline_to_active = managed_owner and owner_status == "offline" and vm.data["status"] == "active"
+                if not (same_source or managed_orphan or offline_to_active):
+                    owner_name = owner.get_display_name() if owner is not None else "unresolved owner"
+                    log.error(
+                        f"AWS source '{self.name}': IP '{address}' in VRF '{vrf.data['name']}' "
+                        f"belongs to another source (owner '{owner_name}'). "
+                        f"Skipping reassignment to ENI '{eni['NetworkInterfaceId']}'.")
+                    continue
+                if managed_orphan or offline_to_active:
+                    reason = "orphaned" if managed_orphan else "offline"
+                    log.warning(
+                        f"AWS source '{self.name}': Reclaiming IP '{address}' in VRF '{vrf.data['name']}' "
+                        f"from {reason} owner '{owner.get_display_name()}' "
+                        f"for ENI '{eni['NetworkInterfaceId']}'.")
+            ip_data = {"address": address, "vrf": vrf, "assigned_object_id": interface,
+                       "assigned_object_type": NBVMInterface}
+            if self.settings.tenant:
+                ip_data["tenant"] = {"name": self.settings.tenant}
+            if existing is None:
+                existing = self.inventory.add_object(NBIPAddress, data=ip_data, source=self)
+            else:
+                existing.update(data=ip_data, source=self)
+            discovered.append(existing)
+            if eni.get("Attachment", {}).get("DeviceIndex") == 0 and primary:
+                vm.update(data={f"primary_ip{parsed.version}": existing}, source=self)
+        for old in interface.get_ip_addresses():
+            if old not in discovered and (old.source is self or self.source_tag in old.get_tags()):
+                old.remove_interface_association()
