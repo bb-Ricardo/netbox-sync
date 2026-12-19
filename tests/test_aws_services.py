@@ -111,6 +111,35 @@ def test_json_safe_normalizes_aware_timestamps_to_utc():
     assert json_safe({"createdAt": timestamp}) == {"createdAt": "2026-11-14T14:30:00+00:00"}
 
 
+def test_aws_tag_custom_field_mapping_covers_optional_resources(make_source, inventory):
+    data = service_data()
+    source = make_source(
+        "sync_s3 = True\nsync_lambda = True\nsync_eks = True\n"
+        "tag_custom_field_mapping = Environment=Environment",
+        data=data)
+    source.apply()
+
+    tagged_resources = [
+        next(vm for vm in inventory.get_all_items(NBVM)
+             if vm.data["custom_fields"].get("aws_instance_id") == INSTANCE),
+        next(vm for vm in inventory.get_all_items(NBVM)
+             if vm.data["custom_fields"].get("aws_service") == "lambda"),
+        next(cluster for cluster in inventory.get_all_items(NBCluster)
+             if cluster.data.get("custom_fields", {}).get("aws_service") == "eks"),
+        next(disk for disk in inventory.get_all_items(NBVirtualDisk)
+             if disk.data["name"] == "inventory-bucket"),
+    ]
+    assert all(item.data["custom_fields"]["environment"] == "test" for item in tagged_resources)
+
+    data["instances"][0]["Tags"] = [
+        tag for tag in data["instances"][0]["Tags"] if tag["Key"] != "Environment"]
+    data["Functions"][0]["Tags"] = {}
+    data["EKSClusters"][0]["tags"] = {}
+    data["Buckets"][0]["Tags"] = []
+    source.apply()
+    assert all(item.data["custom_fields"]["environment"] is None for item in tagged_resources)
+
+
 def test_eks_timestamps_are_stored_as_json(make_source, inventory):
     # boto3 parses EKS timestamps into datetime objects in the local timezone
     local = timezone(timedelta(hours=2))
