@@ -1572,13 +1572,13 @@ class CheckRedfish(SourceBase):
         # a type is a catalog entry shared by identical parts. Without a model or part number
         # the component class is the closest thing to one; the instance name would create a new
         # type for every fan and drive in the fleet
-        reported_model = item_data.get("model") or part_number
-        model = reported_model or item_data.get("inventory_type") or item_data.get("full_name")
+        reported_model = item_data.get("model")
+        model = reported_model or part_number or item_data.get("inventory_type") or item_data.get("full_name")
 
         # a type found by part number or product name exists already, e.g. from the device type
         # library. It was not created by this source, so it is used as it is and never updated.
-        # A fallback model like 'NIC' is shared by all parts without model and part number, so
-        # its type existing must not stop the lookup for a part that does have a product name
+        # A fallback model like 'NIC' or a part number is not a reported model, so a type with
+        # that model existing must not stop the lookup for a part that does have a product name
         if reported_model is None or self.inventory.get_by_data(NBModuleType, data={"model": model}) is None:
             existing_module_type = self.find_existing_module_type(item_data)
             if existing_module_type is not None:
@@ -1635,9 +1635,11 @@ class CheckRedfish(SourceBase):
                 self._logged_module_type_lookup_skipped = True
             return None
 
-        # only types read from NetBox. A type created earlier in this run for another part would
-        # otherwise catch every later part with the same part number or name, depending on the order
-        module_types = [x for x in self.inventory.get_all_items(NBModuleType) if x.is_new is False]
+        # only types read from NetBox which netbox-sync doesn't manage. A type netbox-sync created,
+        # in this or an earlier run, would otherwise catch every later part with the same part
+        # number or name, depending on the order and on which parts were reported before
+        module_types = [x for x in self.inventory.get_all_items(NBModuleType)
+                        if x.is_new is False and primary_tag_name not in x.get_tags()]
 
         part_number = item_data.get("part_number")
         if part_number is not None:

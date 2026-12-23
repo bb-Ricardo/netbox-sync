@@ -23,7 +23,7 @@ from unittest.mock import Mock
 import pytest
 
 from module.netbox.connection import NetBoxHandler
-from module.netbox.object_classes import NBManufacturer, NBModule, NBModuleBay, NBModuleType, NBDevice
+from module.netbox.object_classes import NBManufacturer, NBModule, NBModuleBay, NBModuleType, NBDevice, NBTag
 
 NETBOX_WITH_REPLICATION_CONTROL = "4.6.0"
 NETBOX_WITHOUT_REPLICATION_CONTROL = "4.5.0"
@@ -349,3 +349,51 @@ def test_module_update_does_not_carry_replicate_components(inventory):
     assert req_type == "PATCH"
     assert "replicate_components" not in data
     assert "replicate_components" not in module.data
+
+
+# --- independent of slot order and of the types netbox-sync created before ---
+
+def own_module_type(inventory, model, part_number=None, manufacturer="HPE"):
+    """A module type netbox-sync created in an earlier run, read back from NetBox."""
+
+    module_type = existing_module_type(inventory, model, part_number, manufacturer)
+    module_type.data["tags"] = [inventory.get_by_data(NBTag, data={"name": NetBoxHandler.primary_tag})]
+    return module_type
+
+
+@pytest.mark.parametrize("order", [("unnamed", "named"), ("named", "unnamed")])
+def test_part_number_fallback_model_does_not_hide_a_name_match(source, order):
+    library = existing_module_type(source.inventory, "Lib Adapter HPE", "P123", "HPE")
+    existing_module_type(source.inventory, "Lib Adapter BRCM", "P123", "Broadcom")
+    parts = {
+        "unnamed": {"part_number": "P123", "inventory_type": "NIC", "product_name": "Unknown"},
+        "named": {"part_number": "P123", "inventory_type": "NIC", "product_name": "Lib Adapter HPE"},
+    }
+
+    resolved = {name: source.resolve_module_type(parts[name]) for name in order}
+
+    assert resolved["named"] is library
+    assert resolved["unnamed"].data.get("model") == "P123"
+
+
+def test_types_created_in_an_earlier_run_are_not_reused_for_other_parts(source):
+    own = own_module_type(source.inventory, "Model A", "P123", "Vendor A")
+
+    module_type = source.resolve_module_type({"model": "Model B", "part_number": "P123",
+                                              "manufacturer": "Vendor B", "inventory_type": "NIC"})
+
+    assert module_type is not own
+    assert module_type.data.get("model") == "Model B"
+
+
+@pytest.mark.parametrize("order", [("A", "B"), ("B", "A")])
+def test_part_number_added_to_an_own_type_in_this_run_is_not_reused(source, order):
+    own_module_type(source.inventory, "Model A", None, "Vendor A")
+    parts = {
+        "A": {"model": "Model A", "part_number": "P123", "manufacturer": "Vendor A", "inventory_type": "NIC"},
+        "B": {"model": "Model B", "part_number": "P123", "manufacturer": "Vendor B", "inventory_type": "NIC"},
+    }
+
+    resolved = {name: source.resolve_module_type(parts[name]) for name in order}
+
+    assert resolved["B"].data.get("model") == "Model B"
