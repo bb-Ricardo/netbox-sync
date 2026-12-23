@@ -44,3 +44,23 @@ jobs:
 
       - name: Run tests
         run: pytest -v
+
+  docker-image:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Build the image
+        run: docker build --pull -t netbox-sync:test .
+
+      - name: Run the image
+        run: docker run --rm netbox-sync:test -h
+
+      # only vulnerabilities with a published fix fail the build
+      - name: Scan for fixable vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --quiet --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 netbox-sync:test

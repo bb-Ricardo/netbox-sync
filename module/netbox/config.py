@@ -134,6 +134,18 @@ class NetBoxConfig(ConfigBase):
                          """,
                          default_value=30),
 
+            ConfigOption("prune_devices",
+                         bool,
+                         description="""Whether orphaned devices are pruned as well. If false, orphaned
+                         devices and everything attached to them (interfaces, their IP and MAC
+                         addresses, inventory items, power ports, module bays, modules and cables) are
+                         tagged as orphaned but never deleted, while orphaned virtual machines are still
+                         pruned. A VM which is gone from its source is gone; a device can still exist
+                         (removed from a vCenter, BMC unreachable). Stale parts of a device a source
+                         still reports (a removed NIC, a replaced DIMM) are pruned as before
+                         """,
+                         default_value=True),
+
             ConfigOption("ignore_unknown_source_object_pruning",
                          bool,
                          description="""This will tell netbox-sync to ignore objects in NetBox
@@ -146,7 +158,8 @@ class NetBoxConfig(ConfigBase):
                          str,
                          description="""Set the status of orphaned devices to this value. If undefined
                          the status of a device is never changed by this program. Needs to be a valid
-                         device status in NetBox (i.e: 'decommissioning', 'offline', 'planned') and
+                         device status in NetBox (i.e: 'decommissioning', 'offline', 'planned', or one
+                         added with NetBox's FIELD_CHOICES setting) and
                          requires 'prune_enabled' to be true, as pruning is switched off whenever a
                          source was unavailable. Once a device is reported by a source again its
                          status is set back to 'active', but only if it still carries the status
@@ -159,7 +172,7 @@ class NetBoxConfig(ConfigBase):
                          description="""Set the status of orphaned virtual machines to this value. If
                          undefined the status of a virtual machine is never changed by this program.
                          Needs to be a valid virtual machine status in NetBox (i.e: 'decommissioning',
-                         'offline', 'planned') and requires 'prune_enabled' to be true, as pruning is
+                         'offline', 'planned', or one added with NetBox's FIELD_CHOICES setting) and requires 'prune_enabled' to be true, as pruning is
                          switched off whenever a source was unavailable. Once a virtual machine is
                          reported by a source again its status is set back to 'active', but only if it
                          still carries the status defined here

@@ -168,7 +168,9 @@ class SourceBase:
 
             If there are interfaces which don't match at all then the unmatched interfaces will be
             matched 1:1. Sort both lists (unmatched current interfaces, unmatched new interfaces)
-            by name and assign them each other.
+            by name and assign them each other. Virtual and physical interfaces are paired
+            separately: a virtual interface (e.g. an ESXi vmk) never takes over a physical port,
+            which may have a cable NetBox doesn't allow on a virtual interface.
 
                 eth0 > vNIC 1
                 eth1 > vNIC 2
@@ -218,6 +220,7 @@ class SourceBase:
         }
 
         current_object_interface_names = list()
+        current_object_interface_types = dict()
 
         # current interfaces indexed by WWN for WWN matching, and the names of the Fibre
         # Channel ports among them, which never take part in the leftover 1:1 name pairing
@@ -260,6 +263,10 @@ class SourceBase:
             if int_name is not None:
                 current_object_interfaces[int_name] = interface
                 current_object_interface_names.append(int_name)
+                # LAG and bridge interfaces can't have a cable either, pair them like virtual ones
+                type_value = grab(interface, "data.type.value", fallback=int_type_string)
+                current_object_interface_types[int_name] = \
+                    "virtual" if type_value in ["virtual", "bridge", "lag"] else int_type
 
             if int_wwn is not None:
                 current_interfaces_by_wwn[str(int_wwn).upper()] = interface
@@ -272,6 +279,7 @@ class SourceBase:
                    (len(current_object_interface_names), device_vm_object.get_display_name()))
 
         unmatched_interface_names = list()
+        unmatched_interface_types = dict()
 
         for int_name, int_data in interface_data_dict.items():
 
@@ -338,6 +346,7 @@ class SourceBase:
             # no match found, we match the leftovers just by #1 -> #1, #2 -> #2, ...
             else:
                 unmatched_interface_names.append(int_name)
+                unmatched_interface_types[int_name] = int_type
 
         current_object_interface_names.sort()
         unmatched_interface_names.sort()
@@ -351,7 +360,12 @@ class SourceBase:
             leftover_current_interface_names = [name for name in current_object_interface_names
                                                 if name not in current_fc_interface_names]
 
-            matching_nics = dict(zip(unmatched_interface_names, leftover_current_interface_names))
+            matching_nics = dict()
+            for int_type in ["virtual", "physical"]:
+                matching_nics.update(zip(
+                    [x for x in unmatched_interface_names if unmatched_interface_types.get(x) == int_type],
+                    [x for x in leftover_current_interface_names if current_object_interface_types.get(x) == int_type]
+                ))
 
             for new_int, current_int in matching_nics.items():
                 current_int_object = current_object_interfaces.get(current_int)
@@ -394,8 +408,33 @@ class SourceBase:
         (NBPrefix, None): longest matching IP prefix, or None if no matching prefix was found
         """
 
-        if ip_to_match is None or self.inventory is None:
+        matching_prefixes = self.return_longest_matching_prefixes_for_ip(ip_to_match, site_name)
+
+        if len(matching_prefixes) == 0:
             return
+
+        return matching_prefixes[-1]
+
+    def return_longest_matching_prefixes_for_ip(self, ip_to_match=None, site_name=None) -> list:
+        """
+        Find all prefixes of the longest length matching an IP address. The same prefix
+        can exist in more than one VRF, then all of them are returned. If site_name is
+        set only IP prefixes from that site are matched.
+
+        Parameters
+        ----------
+        ip_to_match: IPv4Address, IPv6Address
+            IP address to find prefixes for
+        site_name: str
+            name of the site the prefixes need to be in
+
+        Returns
+        -------
+        list: longest matching IP prefixes, empty if no matching prefix was found
+        """
+
+        if ip_to_match is None or self.inventory is None:
+            return list()
 
         if not isinstance(ip_to_match, (IPv4Address, IPv6Address)):
             raise ValueError("Value of 'ip_to_match' needs to be an IPv4Address or IPv6Address object.")
@@ -407,10 +446,10 @@ class SourceBase:
             if site_object is None:
                 log.error(f"Unable to find site '{site_name}' for IP {ip_to_match}. "
                           "Skipping to find Prefix for this IP.")
-                return
+                return list()
 
         current_longest_matching_prefix_length = 0
-        current_longest_matching_prefix = None
+        current_longest_matching_prefixes = list()
 
         for prefix in self.inventory.get_prefix_candidates(ip_to_match):
 
@@ -418,15 +457,77 @@ class SourceBase:
                 continue
 
             prefix_network = grab(prefix, f"data.{NBPrefix.primary_key}")
-            if prefix_network is None:
+            if prefix_network is None or ip_to_match not in prefix_network:
                 continue
 
-            if ip_to_match in prefix_network and \
-                    prefix_network.prefixlen >= current_longest_matching_prefix_length:
+            if prefix_network.prefixlen > current_longest_matching_prefix_length:
                 current_longest_matching_prefix_length = prefix_network.prefixlen
-                current_longest_matching_prefix = prefix
+                current_longest_matching_prefixes = [prefix]
+            elif prefix_network.prefixlen == current_longest_matching_prefix_length:
+                current_longest_matching_prefixes.append(prefix)
 
-        return current_longest_matching_prefix
+        return current_longest_matching_prefixes
+
+    def choose_prefix_for_ip(self, prefixes, ip_to_match, interface_object):
+        """
+        Choose the prefix an IP address of an interface belongs to among the longest
+        matching prefixes. If they are all in the same VRF any of them will do. If the
+        same prefix exists in more than one VRF, the VRF of the IP address this
+        interface already has in NetBox is kept, if it is one of them. Otherwise the VRF
+        can't be told and is left unset.
+
+        Parameters
+        ----------
+        prefixes: list
+            longest matching prefixes as returned by return_longest_matching_prefixes_for_ip
+        ip_to_match: IPv4Address, IPv6Address, IPv4Interface, IPv6Interface
+            IP address to choose the prefix for
+        interface_object: NBInterface, NBVMInterface
+            the interface the IP address belongs to
+
+        Returns
+        -------
+        tuple: (NBPrefix or None, bool) the chosen prefix and whether its VRF is ambiguous
+        """
+
+        if len(prefixes) == 0:
+            return None, False
+
+        prefix_vrfs = list()
+        for prefix in prefixes:
+            if grab(prefix, "data.vrf") not in prefix_vrfs:
+                prefix_vrfs.append(grab(prefix, "data.vrf"))
+
+        if len(prefix_vrfs) == 1:
+            return prefixes[-1], False
+
+        address = ip_to_match.ip.compressed if hasattr(ip_to_match, "ip") else ip_to_match.compressed
+        for ip in self.ip_address_objects_for(address):
+            if not grab(ip, "data.address", fallback="").startswith(f"{address}/"):
+                continue
+            # no VRF is what this check leaves behind if it can't decide, not a choice made in NetBox
+            if grab(ip, "data.vrf") is None:
+                continue
+            # the address may sit on a sub interface of the reported one
+            ip_interface_object = ip.get_interface()
+            ip_interface_parent = grab(ip_interface_object, "data.parent")
+            if isinstance(ip_interface_parent, dict):
+                ip_interface_parent = self.inventory.get_by_id(type(ip_interface_object),
+                                                               nb_id=ip_interface_parent.get("id"))
+            if interface_object not in [ip_interface_object, ip_interface_parent]:
+                continue
+            for prefix in prefixes:
+                if grab(prefix, "data.vrf") == grab(ip, "data.vrf"):
+                    return prefix, False
+
+        vrf_names = ", ".join(sorted(vrf.get_display_name() if isinstance(vrf, NetBoxObject) else str(vrf or "global")
+                                for vrf in prefix_vrfs))
+        log.warning(f"IP '{address}' of {interface_object.get_display_name()} matches prefix "
+                    f"'{grab(prefixes[-1], 'data.prefix')}' in more than one VRF ({vrf_names}). "
+                    f"Unable to tell which VRF the IP address belongs to, leaving it unset. "
+                    f"Define a more specific prefix in NetBox to fix this.")
+
+        return prefixes[-1], True
 
     def add_update_interface(self, interface_object, device_object, interface_data, interface_ips=None,
                              vmware_object=None, keep_undiscovered_ips=False):
@@ -600,11 +701,14 @@ class SourceBase:
             prefix_tenant = None
 
             # test for site prefixes first
-            matching_ip_prefix = self.return_longest_matching_prefix_for_ip(ip_object, site_name)
+            matching_ip_prefix_list = self.return_longest_matching_prefixes_for_ip(ip_object, site_name)
 
             # nothing was found then check prefixes without site name
-            if matching_ip_prefix is None:
-                matching_ip_prefix = self.return_longest_matching_prefix_for_ip(ip_object)
+            if len(matching_ip_prefix_list) == 0:
+                matching_ip_prefix_list = self.return_longest_matching_prefixes_for_ip(ip_object)
+
+            matching_ip_prefix, ambiguous_prefix_vrf = \
+                self.choose_prefix_for_ip(matching_ip_prefix_list, ip_object, interface_object)
 
             # matching prefix found, get data from prefix
             if matching_ip_prefix is not None:
@@ -623,10 +727,10 @@ class SourceBase:
                     log.warning(f"IP prefix length of '{ip_object}' ({interface_object.get_display_name()}) "
                                 f"does not match network prefix length '{this_prefix}'!")
 
-                possible_ip_vrf = grab(matching_ip_prefix, "data.vrf")
-                prefix_tenant = grab(matching_ip_prefix, "data.tenant")
-
-                matching_ip_prefixes.append(matching_ip_prefix)
+                if ambiguous_prefix_vrf is False:
+                    possible_ip_vrf = grab(matching_ip_prefix, "data.vrf")
+                    prefix_tenant = grab(matching_ip_prefix, "data.tenant")
+                    matching_ip_prefixes.append(matching_ip_prefix)
 
             else:
                 log_text = f"No matching NetBox prefix for '{ip_object}' found"

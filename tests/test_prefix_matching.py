@@ -23,8 +23,8 @@ from types import SimpleNamespace
 import pytest
 
 from module.netbox.object_classes import (
-    NBCluster, NBClusterType, NBIPAddress, NBLocation, NBPrefix, NBRegion, NBSite, NBSiteGroup, NBVM, NBVMInterface,
-    NBVRF,
+    NBCluster, NBClusterType, NBIPAddress, NBLocation, NBPrefix, NBRegion, NBSite, NBSiteGroup, NBTenant, NBVM,
+    NBVMInterface, NBVRF,
 )
 from module.sources.common.source_base import SourceBase
 
@@ -183,3 +183,120 @@ def test_the_prefix_of_the_own_site_wins_over_the_global_one(inventory, source, 
     ip_objects = sync_ip(source, vm, nic, "10.40.232.163/22")
 
     assert ip_objects[0].data.get("vrf") is site_vrf
+
+
+# The same prefix can exist in more than one VRF, e.g. a 192.168.0.0/16 aggregate per VRF. The longest
+# match alone can't tell them apart: the last one read from NetBox used to win, without a warning.
+
+def test_all_longest_prefixes_of_every_vrf_are_returned(inventory, source):
+    first = add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    second = add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    add_prefix(inventory, "192.0.0.0/8")
+    source.inventory.resolve_relations()
+
+    assert source.return_longest_matching_prefixes_for_ip(ip_address("192.168.2.80")) == [first, second]
+    assert find(source, "192.168.2.80") is second
+
+
+def add_vrfs(inventory, *names):
+    return [inventory.add_object(NBVRF, data={"id": i, "name": name}, read_from_netbox=True)
+            for i, name in enumerate(names, start=2)]
+
+
+def test_an_ip_matching_a_prefix_of_several_vrfs_gets_no_vrf(inventory, source, site, caplog):
+    add_vrfs(inventory, "a", "b")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects[0].data.get("vrf") is None
+    assert "matches prefix '192.168.0.0/16' in more than one VRF (a, b)" in caplog.text
+
+
+def test_the_vrf_the_ip_already_has_on_the_interface_is_kept(inventory, source, site):
+    vrf_a, vrf_b = add_vrfs(inventory, "a", "b")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    ip = inventory.add_object(NBIPAddress, data={
+        "address": "192.168.2.80/24", "vrf": {"id": 2, "name": "a"},
+        "assigned_object_type": "virtualization.vminterface", "assigned_object_id": nic,
+    }, read_from_netbox=True)
+    inventory.resolve_relations()
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects == [ip]
+    assert ip.data.get("vrf") is vrf_a
+
+
+def test_the_same_prefix_twice_in_one_vrf_is_not_ambiguous(inventory, source, site, caplog):
+    vrf_a, = add_vrfs(inventory, "a")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects[0].data.get("vrf") is vrf_a
+    assert "more than one VRF" not in caplog.text
+
+
+def tenants(inventory):
+    return [inventory.add_object(NBTenant, data={"id": i, "name": n}, read_from_netbox=True)
+            for i, n in enumerate(["ta", "tb", "tg"], start=1)]
+
+
+def test_the_kept_vrf_gives_the_tenant_of_its_prefix(inventory, source, site):
+    vrf_a, vrf_b = add_vrfs(inventory, "a", "b")
+    ta, tb, tg = tenants(inventory)
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"}, tenant={"id": 1, "name": "ta"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"}, tenant={"id": 2, "name": "tb"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    source.settings.ip_tenant_inheritance_order = ["prefix"]
+    ip = inventory.add_object(NBIPAddress, data={
+        "address": "192.168.2.80/24", "vrf": {"id": 2, "name": "a"},
+        "assigned_object_type": "virtualization.vminterface", "assigned_object_id": nic,
+    }, read_from_netbox=True)
+    inventory.resolve_relations()
+
+    assert sync_ip(source, vm, nic, "192.168.2.80/24") == [ip]
+    assert ip.data.get("vrf") is vrf_a
+    assert ip.data.get("tenant") is ta
+
+
+def test_a_prefix_global_and_in_a_vrf_stays_unset_on_the_next_run(inventory, source, site):
+    add_vrfs(inventory, "a", "b")
+    tenants(inventory)
+    add_prefix(inventory, "192.168.0.0/16", tenant={"id": 3, "name": "tg"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"}, tenant={"id": 2, "name": "tb"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    source.settings.ip_tenant_inheritance_order = ["prefix"]
+
+    first = sync_ip(source, vm, nic, "192.168.2.80/24")
+    assert first[0].data.get("vrf") is None and first[0].data.get("tenant") is None
+    second = sync_ip(source, vm, nic, "192.168.2.80/24")
+    assert second == first
+    assert second[0].data.get("tenant") is None
+
+
+def test_the_vrf_of_an_ip_on_a_vm_sub_interface_is_kept(inventory, source, site):
+    vrf_a, vrf_b = add_vrfs(inventory, "a", "b")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    child = inventory.add_object(NBVMInterface, data={"name": "eth0.10", "virtual_machine": vm, "parent": nic,
+                                                     "enabled": True}, read_from_netbox=True)
+    ip = inventory.add_object(NBIPAddress, data={
+        "address": "192.168.2.80/24", "vrf": {"id": 3, "name": "b"},
+        "assigned_object_type": "virtualization.vminterface", "assigned_object_id": child,
+    }, read_from_netbox=True)
+    inventory.resolve_relations()
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects == [ip]
+    assert ip.get_interface() is child
+    assert ip.data.get("vrf") is vrf_b
