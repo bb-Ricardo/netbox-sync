@@ -4018,7 +4018,7 @@ class VMWareHandler(SourceBase):
 
         # if guestOS tools ar installed but are not able to determine the os-release
         # then check against this pattern to guess if a correct os string has been returned
-        invalid_patterns = ["Usage:", "Error:", "command not found", "No such file"]
+        invalid_patterns = ["Usage:", "Error:", "command not found", "No such file", "NAME="]
 
         if isinstance(detailed_data, str):
             detailed_data_dict = dict()
@@ -4027,7 +4027,7 @@ class VMWareHandler(SourceBase):
                 if "=" not in detailed_data_item:
                     continue
 
-                detailed_data_key, detailed_data_value = detailed_data_item.split("=")
+                detailed_data_key, detailed_data_value = detailed_data_item.split("=", 1)
                 detailed_data_dict[detailed_data_key] = detailed_data_value.strip("'")
             if len(detailed_data_dict.get("prettyName", "")) > 0:
                 pretty_name = detailed_data_dict.get("prettyName")
@@ -4036,7 +4036,7 @@ class VMWareHandler(SourceBase):
                 platform = pretty_name
                 distro_version = detailed_data_dict.get("distroVersion")
                 if detailed_data_dict.get("familyName", "").lower() == "linux" and \
-                        distro_version is not None and \
+                        distro_version not in [None, "n/a"] and \
                         distro_version not in platform:
                     platform = f'{platform} {distro_version}'
 
