@@ -59,3 +59,19 @@ def test_a_physical_port_left_over_goes_to_a_physical_interface_only(check_redfi
         ("vmk0", "virtual", "00:50:56:67:39:DA"), ("vmnic2", "25gbase-x-sfp28", "10:70:FD:24:61:64")))
 
     assert data == {"vmk0": None, "vmnic2": port}
+
+
+def test_a_lag_or_bridge_left_over_is_paired_like_a_virtual_interface(check_redfish_source):
+    # oVirt reports bonds and bridges as 'virtual', NetBox may have them as 'lag' or 'bridge'
+    context = check_redfish_source()
+    bond = context.inventory.add_object(NBInterface, data={
+        "name": "bond0", "device": context.device, "type": {"value": "lag", "label": "Link Aggregation Group (LAG)"}},
+        read_from_netbox=True)
+    port = context.inventory.add_object(NBInterface, data={
+        "name": "eth0", "device": context.device, "type": {"value": "10gbase-t", "label": "10GBASE-T (10GE)"}},
+        read_from_netbox=True)
+
+    data = context.source.map_object_interfaces_to_current_interfaces(context.device, discovered(
+        ("bond1", "virtual", "00:11:22:33:44:01"), ("eno1", "10gbase-t", "00:11:22:33:44:02")))
+
+    assert data == {"bond1": bond, "eno1": port}

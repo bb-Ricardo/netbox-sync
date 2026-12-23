@@ -263,7 +263,10 @@ class SourceBase:
             if int_name is not None:
                 current_object_interfaces[int_name] = interface
                 current_object_interface_names.append(int_name)
-                current_object_interface_types[int_name] = int_type
+                # LAG and bridge interfaces can't have a cable either, pair them like virtual ones
+                type_value = grab(interface, "data.type.value", fallback=int_type_string)
+                current_object_interface_types[int_name] = \
+                    "virtual" if type_value in ["virtual", "bridge", "lag"] else int_type
 
             if int_wwn is not None:
                 current_interfaces_by_wwn[str(int_wwn).upper()] = interface
