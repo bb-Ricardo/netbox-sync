@@ -82,10 +82,20 @@ def test_disks_left_over_are_paired_in_disk_order(inventory, source, vm):
     in_netbox = add_disks(inventory, vm, {"Hard disk 10": "j.vmdk", "Hard disk 9": "i.vmdk"})
     inventory.resolve_relations()
 
-    source.update_virtual_disks(vm, discovered({"Hard disk 2": "b.vmdk", "Hard disk 11": "k.vmdk"}))
+    source.update_virtual_disks(vm, discovered({"Hard disk 3": "c.vmdk", "Hard disk 4": "d.vmdk"}))
 
-    assert in_netbox["Hard disk 9"].data.get("name") == "Hard disk 2"
-    assert in_netbox["Hard disk 10"].data.get("name") == "Hard disk 11"
+    assert in_netbox["Hard disk 9"].data.get("name") == "Hard disk 3"
+    assert in_netbox["Hard disk 10"].data.get("name") == "Hard disk 4"
+
+
+def test_a_gap_in_the_disk_names_keeps_the_others(inventory, source, vm):
+    in_netbox = add_disks(inventory, vm, {f"Hard disk {i}": f"{i}.vmdk" for i in range(1, 6)})
+    inventory.resolve_relations()
+
+    source.update_virtual_disks(vm, discovered({f"Hard disk {i}": f"{i}.vmdk" for i in (1, 2, 4, 5)}))
+
+    assert renamed(in_netbox) == set()
+    assert [name for name, disk in in_netbox.items() if disk.deleted] == ["Hard disk 3"]
 
 
 def test_a_new_disk_is_added(inventory, source, vm):
