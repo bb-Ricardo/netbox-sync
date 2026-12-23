@@ -58,6 +58,20 @@ jobs:
             type=semver,pattern={{version}}
             type=ref,event=branch
 
+      - name: Build for the vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: netbox-sync:scan
+
+      # only vulnerabilities with a published fix fail the build
+      - name: Scan for fixable vulnerabilities
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+            aquasec/trivy@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --quiet --ignore-unfixed --severity HIGH,CRITICAL --exit-code 1 netbox-sync:scan
+
       - name: Build and push with tags - ${{ steps.meta.outputs.tags }}
         uses: docker/build-push-action@v6
         with:
