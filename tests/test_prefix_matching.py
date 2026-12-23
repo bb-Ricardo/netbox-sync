@@ -23,8 +23,8 @@ from types import SimpleNamespace
 import pytest
 
 from module.netbox.object_classes import (
-    NBCluster, NBClusterType, NBIPAddress, NBLocation, NBPrefix, NBRegion, NBSite, NBSiteGroup, NBVM, NBVMInterface,
-    NBVRF,
+    NBCluster, NBClusterType, NBIPAddress, NBLocation, NBPrefix, NBRegion, NBSite, NBSiteGroup, NBTenant, NBVM,
+    NBVMInterface, NBVRF,
 )
 from module.sources.common.source_base import SourceBase
 
@@ -242,3 +242,61 @@ def test_the_same_prefix_twice_in_one_vrf_is_not_ambiguous(inventory, source, si
 
     assert ip_objects[0].data.get("vrf") is vrf_a
     assert "more than one VRF" not in caplog.text
+
+
+def tenants(inventory):
+    return [inventory.add_object(NBTenant, data={"id": i, "name": n}, read_from_netbox=True)
+            for i, n in enumerate(["ta", "tb", "tg"], start=1)]
+
+
+def test_the_kept_vrf_gives_the_tenant_of_its_prefix(inventory, source, site):
+    vrf_a, vrf_b = add_vrfs(inventory, "a", "b")
+    ta, tb, tg = tenants(inventory)
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"}, tenant={"id": 1, "name": "ta"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"}, tenant={"id": 2, "name": "tb"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    source.settings.ip_tenant_inheritance_order = ["prefix"]
+    ip = inventory.add_object(NBIPAddress, data={
+        "address": "192.168.2.80/24", "vrf": {"id": 2, "name": "a"},
+        "assigned_object_type": "virtualization.vminterface", "assigned_object_id": nic,
+    }, read_from_netbox=True)
+    inventory.resolve_relations()
+
+    assert sync_ip(source, vm, nic, "192.168.2.80/24") == [ip]
+    assert ip.data.get("vrf") is vrf_a
+    assert ip.data.get("tenant") is ta
+
+
+def test_a_prefix_global_and_in_a_vrf_stays_unset_on_the_next_run(inventory, source, site):
+    add_vrfs(inventory, "a", "b")
+    tenants(inventory)
+    add_prefix(inventory, "192.168.0.0/16", tenant={"id": 3, "name": "tg"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"}, tenant={"id": 2, "name": "tb"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    source.settings.ip_tenant_inheritance_order = ["prefix"]
+
+    first = sync_ip(source, vm, nic, "192.168.2.80/24")
+    assert first[0].data.get("vrf") is None and first[0].data.get("tenant") is None
+    second = sync_ip(source, vm, nic, "192.168.2.80/24")
+    assert second == first
+    assert second[0].data.get("tenant") is None
+
+
+def test_the_vrf_of_an_ip_on_a_vm_sub_interface_is_kept(inventory, source, site):
+    vrf_a, vrf_b = add_vrfs(inventory, "a", "b")
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 2, "name": "a"})
+    add_prefix(inventory, "192.168.0.0/16", vrf={"id": 3, "name": "b"})
+    vm, nic = vm_interface_at_site(inventory, source, site)
+    child = inventory.add_object(NBVMInterface, data={"name": "eth0.10", "virtual_machine": vm, "parent": nic,
+                                                     "enabled": True}, read_from_netbox=True)
+    ip = inventory.add_object(NBIPAddress, data={
+        "address": "192.168.2.80/24", "vrf": {"id": 3, "name": "b"},
+        "assigned_object_type": "virtualization.vminterface", "assigned_object_id": child,
+    }, read_from_netbox=True)
+    inventory.resolve_relations()
+
+    ip_objects = sync_ip(source, vm, nic, "192.168.2.80/24")
+
+    assert ip_objects == [ip]
+    assert ip.get_interface() is child
+    assert ip.data.get("vrf") is vrf_b

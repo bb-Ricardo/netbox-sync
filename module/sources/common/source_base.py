@@ -491,7 +491,16 @@ class SourceBase:
         for ip in self.ip_address_objects_for(address):
             if not grab(ip, "data.address", fallback="").startswith(f"{address}/"):
                 continue
-            if ip.get_interface() != interface_object:
+            # no VRF is what this check leaves behind if it can't decide, not a choice made in NetBox
+            if grab(ip, "data.vrf") is None:
+                continue
+            # the address may sit on a sub interface of the reported one
+            ip_interface_object = ip.get_interface()
+            ip_interface_parent = grab(ip_interface_object, "data.parent")
+            if isinstance(ip_interface_parent, dict):
+                ip_interface_parent = self.inventory.get_by_id(type(ip_interface_object),
+                                                               nb_id=ip_interface_parent.get("id"))
+            if interface_object not in [ip_interface_object, ip_interface_parent]:
                 continue
             for prefix in prefixes:
                 if grab(prefix, "data.vrf") == grab(ip, "data.vrf"):
