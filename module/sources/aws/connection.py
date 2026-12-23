@@ -207,8 +207,8 @@ class AWSHandler(SourceBase):
         if tags is None:
             return {}
         return {
-            self.aws_tag_custom_field_names[tag_key]: tags.get(tag_key)
-            for tag_key in self.settings.tag_custom_field_mapping
+            field_name: tags.get(tag_key)
+            for tag_key, field_name in self.aws_tag_custom_field_names.items()
         }
 
     def reconcile_tags(self, item, tags):
@@ -351,10 +351,33 @@ class AWSHandler(SourceBase):
         return f"{name[:limit - 13]}-{suffix}"
 
     def service_object(self, object_type, identity, data):
+        """
+        Find the NetBox object of an AWS resource by its aws_resource_id. An object without that
+        ID is taken over if it is the only one with this name and parent, belongs to this source
+        and has no other aws_service, instead of ending in a name collision.
+        """
         fields = data["custom_fields"]
         fields["aws_metadata"] = json_safe(fields["aws_metadata"])
-        matches = [item for item in self.inventory.get_all_items(object_type)
+        items = self.inventory.get_all_items(object_type)
+        matches = [item for item in items
                    if (item.data.get("custom_fields") or {}).get("aws_resource_id") == identity]
+        parent = "virtual_machine" if object_type is NBVirtualDisk else "cluster" if object_type is NBVM else "group"
+        if not matches:
+            name_matches = [item for item in items
+                            if item.data.get("name") == data["name"] and
+                            item.data.get(parent) is data.get(parent)]
+            if len(name_matches) == 1:
+                candidate = name_matches[0]
+                candidate_fields = candidate.data.get("custom_fields") or {}
+                candidate_identity = candidate_fields.get("aws_resource_id")
+                candidate_service = candidate_fields.get("aws_service")
+                identity_missing = candidate_identity is None or (
+                    isinstance(candidate_identity, str) and not candidate_identity.strip())
+                service = (data.get("custom_fields") or {}).get("aws_service")
+                service_matches = candidate_service in (None, "", service)
+                source_managed = candidate.source is self or self.source_tag in candidate.get_tags()
+                if identity_missing and service_matches and source_managed:
+                    matches = [candidate]
         if len(matches) > 1:
             raise ValueError(f"Multiple NetBox {object_type.name} objects match AWS resource '{identity}'")
         if matches:
@@ -363,9 +386,8 @@ class AWSHandler(SourceBase):
                 raise ValueError(f"AWS resource '{identity}' belongs to another source")
             item.update(data=data, source=self)
         else:
-            parent = "virtual_machine" if object_type is NBVirtualDisk else "cluster" if object_type is NBVM else "group"
             if any(item.data.get("name") == data["name"] and item.data.get(parent) is data.get(parent)
-                   for item in self.inventory.get_all_items(object_type)):
+                   for item in items):
                 raise ValueError(f"NetBox {object_type.name} name collision for AWS resource '{identity}'")
             item = self.inventory.add_object(object_type, data=data, source=self)
         self.reconcile_tags(item, data["tags"])
@@ -628,18 +650,23 @@ class AWSHandler(SourceBase):
             })
         self.aws_tag_custom_field_names = {}
         for tag_key, field_label in self.settings.tag_custom_field_mapping.items():
+            field = self.inventory.get_by_data(
+                NBCustomField, data={"name": self.format_custom_field_name(field_label)})
+            if field is not None:
+                field_type = field.data.get("type")
+                if isinstance(field_type, dict):
+                    field_type = field_type.get("value")
+                if field_type != "text":
+                    log.error(
+                        f"AWS source '{self.name}': skipping AWS tag '{tag_key}' mapping to NetBox custom "
+                        f"field '{field.data['name']}': expected type 'text', got '{field_type}'. "
+                        "Existing field values will be left unchanged.")
+                    continue
             field = self.add_update_custom_field({
                 "name": field_label, "label": field_label,
                 "object_types": [NBVM.object_type, NBCluster.object_type, NBVirtualDisk.object_type],
                 "type": "text", "description": f"Mapped from AWS tag '{tag_key}' ({self.name})",
             })
-            field_type = field.data.get("type")
-            if isinstance(field_type, dict):
-                field_type = field_type.get("value")
-            if field_type != "text":
-                raise ValueError(
-                    f"NetBox custom field '{field.data['name']}' mapped from AWS tag '{tag_key}' "
-                    f"must have type 'text', not '{field_type}'")
             self.aws_tag_custom_field_names[tag_key] = field.data["name"]
         if any((self.settings.sync_s3, self.settings.sync_lambda, self.settings.sync_eks)):
             types = [NBVM.object_type, NBCluster.object_type, NBVirtualDisk.object_type]
