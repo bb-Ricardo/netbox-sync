@@ -153,8 +153,8 @@ class AWSConfig(ConfigBase):
                 continue
             tag_key, separator, field_label = entry.partition("=")
             tag_key, field_label = tag_key.strip(' "\''), field_label.strip(' "\'')
-            field_slug = NetBoxObject.format_slug(
-                re.sub("-+", "-", field_label.replace("_", "-")).strip("-"), 100) if field_label else ""
+            slug_input = re.sub("-+", "-", field_label.replace("_", "-")).strip("-")
+            field_slug = NetBoxObject.format_slug(slug_input, 100) if slug_input else ""
             field_name = field_slug[:50].replace("-", "_")
             if not separator or not tag_key or not field_label or not field_name or len(field_slug) > 50 or \
                     tag_key in mappings or field_name in field_names or field_name.startswith("aws_"):
