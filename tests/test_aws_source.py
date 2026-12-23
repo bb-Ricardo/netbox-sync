@@ -721,6 +721,14 @@ def test_invalid_config_fails(make_source, extra):
         make_source(extra)
 
 
+@pytest.mark.parametrize("field_label", ["___", "---", "_-_", "!!!"])
+def test_invalid_tag_custom_field_name_reports_config_error(make_source, caplog, field_label):
+    with pytest.raises(SystemExit):
+        make_source(f"tag_custom_field_mapping = Environment={field_label}")
+
+    assert "Malformed, duplicate, or reserved AWS tag custom field mapping" in caplog.text
+
+
 @pytest.fixture
 def sdk(monkeypatch):
     session = boto3.Session(
