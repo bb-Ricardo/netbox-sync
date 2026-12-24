@@ -400,6 +400,10 @@ class NetBoxObject:
         # updated items which are only sent to NetBox in the last update run
         self.deferred_items = list()
         self.source = source
+        # an object referenced by an object of a source is claimed by that source as well and gets
+        # its tags. Objects the source only uses but doesn't manage (e.g. a module type from the
+        # device type library) set this to False
+        self.claimed_by_reference = True
         self.deleted = False
         self._original_data = dict()
 
@@ -737,7 +741,8 @@ class NetBoxObject:
                     value = self.inventory.add_update_object(defined_value_type, data=value, source=source)
 
                 # add source if currently undefined (read from NetBox)
-                value.set_source(source)
+                if value.claimed_by_reference is True:
+                    value.set_source(source)
 
             # add to parsed data dict
             parsed_data[key] = value
@@ -848,8 +853,10 @@ class NetBoxObject:
                     return reduced_data
 
                 current_value = reduce_custom_fields_for_write(current_value)
-                current_value_str = str(current_value)
                 new_value = {**current_value, **reduce_custom_fields_for_write(new_value)}
+                if current_value == new_value:
+                    continue
+                current_value_str = str(current_value)
                 new_value_str = str(new_value)
             elif isinstance(new_value, (NetBoxObject, NBObjectList)):
                 new_value_str = str(new_value.get_display_name())
@@ -2174,6 +2181,9 @@ class NBDevice(NetBoxObject):
 
     skip_object_if_mandatory_attr_is_missing = True
 
+    # NetBox's built-in choices; add_status_choice() adds one that FIELD_CHOICES added in NetBox
+    status_choices = ["offline", "active", "planned", "staged", "failed", "inventory", "decommissioning"]
+
     def __init__(self, *args, **kwargs):
         self.data_model = {
             "name": 64,
@@ -2183,7 +2193,7 @@ class NBDevice(NetBoxObject):
             "platform": NBPlatform,
             "serial": 50,
             "site": NBSite,
-            "status": ["offline", "active", "planned", "staged", "failed", "inventory", "decommissioning"],
+            "status": self.status_choices,
             "cluster": NBCluster,
             "asset_tag": 50,
             "primary_ip4": NBIPAddress,
@@ -2205,6 +2215,24 @@ class NBDevice(NetBoxObject):
         super().update(data=data, read_from_netbox=read_from_netbox, source=source)
 
 
+    @classmethod
+    def add_status_choice(cls, status):
+        """
+        Accept a status which is not one of NetBox's built-in choices, because the user
+        configured it (NetBox's FIELD_CHOICES setting can add choices, e.g. 'deleted').
+        NetBox itself still rejects a status it doesn't know.
+
+        Parameters
+        ----------
+        status: str, None
+            the status to accept, None does nothing
+        """
+
+        if status is not None and status not in cls.status_choices:
+            log.info(f"Accepting the {cls.name} status '{status}', which is not one of NetBox's built-in choices")
+            cls.status_choices.append(status)
+
+
 class NBVM(NetBoxObject):
     name = "virtual machine"
     api_path = "virtualization/virtual-machines"
@@ -2213,11 +2241,15 @@ class NBVM(NetBoxObject):
     secondary_key = "cluster"
     prune = True
 
+    # NetBox's built-in choices; add_status_choice() adds one that FIELD_CHOICES added in NetBox
+    status_choices = ["offline", "active", "planned", "staged", "failed", "decommissioning"]
+    add_status_choice = classmethod(NBDevice.add_status_choice.__func__)
+
     def __init__(self, *args, **kwargs):
         self.data_model = {
             "name": 64,
             "serial": 50,
-            "status": ["offline", "active", "planned", "staged", "failed", "decommissioning"],
+            "status": self.status_choices,
             "cluster": NBCluster,
             "role": NBDeviceRole,
             "platform": NBPlatform,
