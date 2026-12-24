@@ -593,7 +593,7 @@ class NetBoxHandler:
         if netbox_objects_to_query is None:
             raise AttributeError(f"Attribute netbox_objects_to_query is: '{netbox_objects_to_query}'")
 
-        # try to read cached file witch stores the NetBox version the cache was build upon
+        # try to read cached file witch stores the NetBox version the cache was built upon
         cache_tainted = True
         cached_version_file_name = f"{self.cache_directory}{os.sep}cached_version"
         cached_version = None
@@ -608,9 +608,15 @@ class NetBoxHandler:
             cache_tainted = False
         else:
             if cached_version is not None:
-                log.info(f"Cache was build for NetBox version {cached_version} "
+                log.info(f"Cache was built for NetBox version {cached_version} "
                          f"which does not match discovered NetBox version {self.inventory.netbox_api_version}. "
                          f"Rebuilding cache.")
+
+        # Custom field definitions are needed to validate cached object field names.
+        if NBCustomField in netbox_objects_to_query:
+            netbox_objects_to_query = [NBCustomField] + [
+                cls for cls in netbox_objects_to_query if cls is not NBCustomField
+            ]
 
         # query all dependencies
         for nb_object_class in netbox_objects_to_query:
@@ -669,6 +675,25 @@ class NetBoxHandler:
 
                     elif self.testing_cache is False:
                         cache_this_class = False
+
+            if latest_update is not None and NBCustomField in self.resolved_dependencies:
+                field_names = {
+                    field.data.get("name")
+                    for field in self.inventory.get_all_items(NBCustomField)
+                    if nb_object_class.object_type in (
+                        field.data.get("object_types") or field.data.get("content_types") or []
+                    )
+                    and isinstance(field.data.get("name"), str)
+                }
+                folded_names = {name.casefold() for name in field_names}
+                if any(
+                    name not in field_names and name.casefold() in folded_names
+                    for obj in cached_nb_data
+                    for name in (obj.get("custom_fields") or {})
+                ):
+                    log.info(f"Cached '{nb_object_class.name}' custom field names differ in case from "
+                             "NetBox definitions. Requesting all of them.")
+                    latest_update = None
 
             if self.testing_cache is True and len(cached_nb_data) > 0:
                 self.inventory.load_from_netbox(nb_object_class, cached_nb_data)

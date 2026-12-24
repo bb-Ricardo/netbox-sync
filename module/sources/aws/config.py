@@ -14,6 +14,7 @@ from module.common.misc import quoted_split
 from module.config import source_config_section_name
 from module.config.base import ConfigBase
 from module.config.option import ConfigOption
+from module.netbox import NetBoxObject
 from module.sources.common.config import (
     config_option_enabled_definition,
     config_option_permitted_subnets_definition,
@@ -77,6 +78,12 @@ class AWSConfig(ConfigBase):
                          config_example="us-east-1/vpc-0123456789abcdef0 = Production VPC"),
             ConfigOption("tag_keys", str,
                          description="AWS tag keys to copy as namespaced NetBox tags; unset imports none."),
+            ConfigOption(
+                "tag_custom_field_mapping", str,
+                description="""Optional AWS tag key=NetBox custom field name mappings.
+                Mapped values are synchronized to text custom fields on imported AWS resources.
+                Non-text mappings are skipped with an error; existing values are preserved.""",
+                config_example="Environment=Environment, Built-with=Built with"),
             ConfigOption("tenant", str, description="Optional NetBox tenant for AWS VMs and IPs."),
             ConfigOption("dns_name_lookup", bool, default_value=False,
                          description="Perform reverse DNS lookups for imported private IPs."),
@@ -128,6 +135,37 @@ class AWSConfig(ConfigBase):
                 log.error(f"AWS '{self.source_name}' organization_account_ids must be unset or nonempty.")
                 self.set_validation_failed()
             option.set_value(entries)
+
+        option = self.get_option_by_name("tag_custom_field_mapping")
+        mappings = {}
+        field_names = set()
+        mapping_value = option.value
+        if mapping_value is not None and not isinstance(mapping_value, (str, list)):
+            log.error(f"AWS '{self.source_name}' option 'tag_custom_field_mapping' must be a string or list.")
+            self.set_validation_failed()
+            mapping_value = None
+        entries = mapping_value if isinstance(mapping_value, list) else quoted_split(mapping_value) \
+            if mapping_value else []
+        for entry in entries:
+            if not isinstance(entry, str):
+                log.error(f"AWS '{self.source_name}' tag_custom_field_mapping contains an invalid entry.")
+                self.set_validation_failed()
+                continue
+            tag_key, separator, field_label = entry.partition("=")
+            tag_key, field_label = tag_key.strip(' "\''), field_label.strip(' "\'')
+            slug_input = re.sub("-+", "-", field_label.replace("_", "-")).strip("-")
+            field_slug = NetBoxObject.format_slug(slug_input, 100) if slug_input else ""
+            field_name = field_slug[:50].replace("-", "_")
+            if not separator or not tag_key or not field_label or not field_name or len(field_slug) > 50 or \
+                    tag_key in mappings or field_name in field_names or field_name.startswith("aws_"):
+                log.error(
+                    f"Malformed, duplicate, or reserved AWS tag custom field mapping '{entry}'; "
+                    "expected a unique AWS tag key=custom field name (custom field names must not start with 'aws_').")
+                self.set_validation_failed()
+                continue
+            mappings[tag_key] = field_label
+            field_names.add(field_name)
+        option.set_value(mappings)
 
         if not self.get_option_by_name("organization").value and (
                 self.get_option_by_name("organization_account_ids").value or

@@ -853,8 +853,10 @@ class NetBoxObject:
                     return reduced_data
 
                 current_value = reduce_custom_fields_for_write(current_value)
-                current_value_str = str(current_value)
                 new_value = {**current_value, **reduce_custom_fields_for_write(new_value)}
+                if current_value == new_value:
+                    continue
+                current_value_str = str(current_value)
                 new_value_str = str(new_value)
             elif isinstance(new_value, (NetBoxObject, NBObjectList)):
                 new_value_str = str(new_value.get_display_name())
