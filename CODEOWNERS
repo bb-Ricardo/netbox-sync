@@ -8,3 +8,7 @@
 /docs/source_ovirt.md @ekrichbaum
 /module/sources/openstack/ @ekrichbaum
 /docs/source_openstack.md @ekrichbaum
+/module/sources/digitalocean/ @ekrichbaum
+/docs/source_digitalocean.md @ekrichbaum
+/module/sources/aws/ @ekrichbaum
+/docs/source_aws.md @ekrichbaum

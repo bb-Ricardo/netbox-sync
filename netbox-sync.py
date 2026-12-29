@@ -101,9 +101,10 @@ def main():
 
     # collect all dependent object classes
     log.info("Querying necessary objects from NetBox. This might take a while.")
-    for source in sources:
-        nb_handler.query_current_data(source.dependent_netbox_objects)
-
+    nb_handler.query_current_data([
+        object_class for source in sources for object_class in source.dependent_netbox_objects
+    ])
+    
     log.info("Finished querying necessary objects from NetBox")
 
     # resolve object relations within the initial inventory

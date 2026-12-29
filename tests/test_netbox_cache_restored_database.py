@@ -20,7 +20,7 @@ from unittest.mock import Mock
 import pytest
 
 from module.netbox.connection import NetBoxHandler
-from module.netbox.object_classes import NBTag
+from module.netbox.object_classes import NBCustomField, NBTag, NBVM
 
 OLDER = "2026-11-12T08:00:00.000000Z"
 NEWER = "2026-12-07T08:19:00.000000Z"
@@ -90,3 +90,43 @@ def test_matching_cache_is_used_without_a_full_request(tmp_path, changed):
     handler.query_current_data([NBTag])
     assert full_requests(handler) == []
     assert loaded(handler)[2]["description"] == ("changed" if changed else "b")
+
+
+@pytest.mark.parametrize("cached_name, refreshed", [("built_with", True), ("Built_With", False)])
+def test_cached_custom_field_name_respects_current_case(tmp_path, inventory, cached_name, refreshed):
+    handler = object.__new__(NetBoxHandler)
+    handler.settings = types.SimpleNamespace(use_caching=True)
+    handler.cache_directory = str(tmp_path)
+    handler.testing_cache = False
+    handler.resolved_dependencies = set()
+    handler.inventory = inventory
+    inventory.netbox_api_version = "4.7"
+    (tmp_path / "cached_version").write_text("4.7")
+    cached = {"id": 1, "name": "vm", "last_updated": OLDER, "custom_fields": {cached_name: "Terraform"}}
+    with open(tmp_path / f"{NBVM.__name__}.cache", "wb") as cache_file:
+        pickle.dump([cached], cache_file)
+
+    field = {"id": 1, "name": "Built_With", "type": {"value": "text"},
+             "object_types": [NBVM.object_type]}
+    environment = {"id": 2, "name": "Environment", "type": {"value": "text"},
+                   "object_types": [NBVM.object_type]}
+    current = {**cached, "custom_fields": {"Built_With": "Terraform"}}
+
+    def request(object_class, params=None):
+        if object_class is NBCustomField:
+            return {"results": [field, environment]}
+        if params and params.get("brief"):
+            return {"results": [{"id": 1, "last_updated": OLDER}]}
+        if params:
+            return {"results": []}
+        return {"results": [current]}
+
+    handler.request = Mock(side_effect=request)
+    handler.query_current_data([NBVM, NBCustomField])
+
+    vm, = inventory.get_all_items(NBVM)
+    assert vm.data["custom_fields"] == {"Built_With": "Terraform"}
+    vm_requests = [call for call in full_requests(handler) if call.args[0] is NBVM]
+    assert bool(vm_requests) is refreshed
+    vm.update({"custom_fields": {"Environment": "Dev"}})
+    assert vm.data["custom_fields"] == {"Built_With": "Terraform", "Environment": "Dev"}

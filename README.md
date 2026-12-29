@@ -297,6 +297,8 @@ The program operates mainly like this
 ## NetBox connection
 Request all current NetBox objects. Use caching whenever possible.
 Objects must provide "last_updated" attribute to support caching for this object type.
+When cached custom field names differ in case from current NetBox definitions,
+the affected object type is fetched again to avoid sending obsolete field names.
 
 Actually perform the request and retry x times if request times out.
 Program will exit if all retries failed!
